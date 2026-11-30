@@ -22,7 +22,9 @@ import { parsePagination } from '../utils/pagination';
 import { AppError } from '../utils/response';
 import { discountForAmount } from '../utils/promotionMath';
 import { mapStorefrontProductInformation } from '../utils/productInformation';
-import { getOrLoad } from './storefront/storefrontCache';
+import { getOrLoad, clearStorefrontCaches } from './storefront/storefrontCache';
+import { InventoryService } from './InventoryService';
+import { istDayString } from '../utils/istDay';
 
 /* ------------------------------------------------------------------ */
 /*  Shapes returned to the shopkeeper app                             */
@@ -129,6 +131,19 @@ export interface SellerListingItemDTO {
   isMedicalProduct?: boolean;
   isSeasonalProduct?: boolean;
   isOtherProduct?: boolean;
+  isFoodProduct?: boolean;
+  dailyPreparationCapacity?: number;
+  remainingDailyCapacity?: number;
+  dietaryTag?: string;
+  cuisine?: string;
+  itemType?: string;
+  servingSize?: string;
+  servingUnit?: string;
+  variants?: Array<any>;
+  addonGroups?: Array<any>;
+  foodInformation?: any;
+  availabilityDetails?: any;
+  foodDetails?: Record<string, any>;
   festival?: string;
   seasonalSubcategory?: string;
   specifications?: Record<string, any>;
@@ -179,6 +194,19 @@ export interface MasterProductDetailDTO {
   isMedicalProduct?: boolean;
   isSeasonalProduct?: boolean;
   isOtherProduct?: boolean;
+  isFoodProduct?: boolean;
+  dailyPreparationCapacity?: number;
+  remainingDailyCapacity?: number;
+  dietaryTag?: string;
+  cuisine?: string;
+  itemType?: string;
+  servingSize?: string;
+  servingUnit?: string;
+  variants?: Array<any>;
+  addonGroups?: Array<any>;
+  foodInformation?: any;
+  availabilityDetails?: any;
+  foodDetails?: Record<string, any>;
   festival?: string;
   seasonalSubcategory?: string;
   specifications?: Record<string, any>;
@@ -219,6 +247,13 @@ export interface SellerListingDetailDTO {
     unit?: string;
     vertical?: string;
     isMedicalProduct?: boolean;
+    isSeasonalProduct?: boolean;
+    isFoodProduct?: boolean;
+    dailyPreparationCapacity?: number;
+    remainingDailyCapacity?: number;
+    variants?: Array<any>;
+    addonGroups?: Array<any>;
+    foodDetails?: Record<string, any>;
     mrpPaise?: number;
     reviewStatus: 'approved' | 'under_review' | 'pending_review' | 'rejected';
     rejectionReason?: string;
@@ -666,7 +701,8 @@ async function getCachedMasterCount(filter: FilterQuery<typeof MasterProduct>): 
 export function invalidateTaxonomyCache(): void {
   taxonomyCache = null;
   taxonomyFetchPromise = null;
-  logger.info('Taxonomy cache invalidated');
+  clearStorefrontCaches();
+  logger.info('Taxonomy cache and storefront caches invalidated');
 }
 
 async function getCachedTaxonomy(): Promise<{
@@ -874,7 +910,14 @@ async function buildMasterDetail(
     product.isSeasonalProduct ||
     category?.vertical === 'SEASONAL'
   );
-  const vertical = product.vertical || category?.vertical || (isMed ? 'MEDICAL' : 'KIRANA');
+  const isFood = Boolean(
+    product.vertical === 'FOOD' ||
+    (product as any).isFoodProduct ||
+    category?.vertical === 'FOOD' ||
+    category?.code?.startsWith('F_') ||
+    (product as any).dietaryTag != null
+  );
+  const vertical = product.vertical || category?.vertical || (isFood ? 'FOOD' : isSeasonal ? 'SEASONAL' : isMed ? 'MEDICAL' : 'KIRANA');
 
   return {
     id: String(product._id),
@@ -901,6 +944,16 @@ async function buildMasterDetail(
     vertical,
     isMedicalProduct: isMed,
     isSeasonalProduct: isSeasonal,
+    isFoodProduct: isFood,
+    dietaryTag: (product as any).dietaryTag || undefined,
+    cuisine: (product as any).cuisine || undefined,
+    itemType: (product as any).itemType || undefined,
+    servingSize: (product as any).servingSize || undefined,
+    servingUnit: (product as any).servingUnit || undefined,
+    variants: (product as any).variants || [],
+    addonGroups: (product as any).addonGroups || [],
+    foodInformation: (product as any).foodInformation || undefined,
+    availabilityDetails: (product as any).availabilityDetails || undefined,
 
     festival: product.festival || undefined,
     seasonalSubcategory: product.seasonalSubcategory || undefined,
@@ -941,25 +994,71 @@ export class SellerCatalogueService {
     const filter: FilterQuery<typeof Category> = { status: 'ACTIVE' };
     const normalizedVertical = vertical?.toUpperCase();
     if (normalizedVertical === 'KIRANA') {
-      filter.$and = [
-        { code: { $ne: 'MED' } },
-        { slug: { $ne: 'pharmacy-medicines' } },
-        { vertical: { $ne: 'MEDICAL' } },
-        { vertical: { $ne: 'SEASONAL' } },
-        { code: { $ne: 'FEST' } },
+      filter.$or = [
+        { verticals: 'KIRANA' },
+        { verticals: 'ALL' },
+        { vertical: 'KIRANA' },
+        {
+          $and: [
+            { vertical: { $exists: false } },
+            { verticals: { $exists: false } },
+            { code: { $ne: 'MED' } },
+            { code: { $ne: 'FEST' } },
+            { code: { $not: /^F_/i } },
+            { slug: { $ne: 'pharmacy-medicines' } },
+            { slug: { $not: /food|restaurant|bakery|cake|sweet|dessert/i } },
+          ],
+        },
+        {
+          $and: [
+            { vertical: null },
+            { code: { $ne: 'MED' } },
+            { code: { $ne: 'FEST' } },
+            { code: { $not: /^F_/i } },
+            { slug: { $ne: 'pharmacy-medicines' } },
+            { slug: { $not: /food|restaurant|bakery|cake|sweet|dessert/i } },
+          ],
+        },
       ];
     } else if (normalizedVertical === 'MEDICAL') {
       filter.$or = [
+        { verticals: 'MEDICAL' },
+        { verticals: 'ALL' },
         { code: 'MED' },
         { slug: 'pharmacy-medicines' },
         { vertical: 'MEDICAL' },
       ];
     } else if (normalizedVertical === 'SEASONAL') {
-      filter.vertical = 'SEASONAL';
+      filter.$or = [
+        { verticals: 'SEASONAL' },
+        { verticals: 'ALL' },
+        { vertical: 'SEASONAL' },
+      ];
+    } else if (normalizedVertical === 'FOOD') {
+      filter.$or = [
+        { verticals: 'FOOD', code: { $nin: ['F_BAKE', 'F_SWEE'] } },
+        { vertical: 'FOOD', code: { $nin: ['F_BAKE', 'F_SWEE'] } },
+        { code: { $regex: /^F_/i, $nin: ['F_BAKE', 'F_SWEE'] } },
+      ];
+    } else if (normalizedVertical === 'BAKERY') {
+      filter.$or = [
+        { verticals: 'BAKERY' },
+        { verticals: 'ALL' },
+        { vertical: 'BAKERY' },
+        { code: 'F_BAKE' },
+        { code: 'F_SWEE' },
+        { slug: { $regex: /bakery|cake|sweet|dessert/i } },
+      ];
+    } else if (normalizedVertical) {
+      filter.$or = [
+        { verticals: normalizedVertical },
+        { verticals: 'ALL' },
+        { vertical: normalizedVertical },
+      ];
     }
 
     const cats = await Category.find(filter)
-      .select('name slug imageUrl displayOrder code vertical festival')
+      .select('name slug imageUrl displayOrder code vertical verticals festival')
       .sort({ displayOrder: 1, name: 1 })
       .lean();
     return cats.map((c) => ({
@@ -968,6 +1067,7 @@ export class SellerCatalogueService {
       slug: c.slug,
       code: c.code,
       vertical: c.vertical,
+      verticals: (c as any).verticals || (c.vertical ? [c.vertical] : []),
       festival: c.festival,
       imageUrl: c.imageUrl,
       displayOrder: c.displayOrder ?? 0,
@@ -975,11 +1075,23 @@ export class SellerCatalogueService {
     }, 10 * 60_000);
   }
 
-  static async listSubcategories(categoryId: string): Promise<TaxonomyOptionDTO[]> {
+  static async listSubcategories(categoryId: string, vertical?: string): Promise<TaxonomyOptionDTO[]> {
     if (!categoryId || !mongoose.Types.ObjectId.isValid(categoryId)) return [];
-    return getOrLoad(`tax:subs:${categoryId}`, async () => {
-    let rows = await Subcategory.find({ categoryId, status: 'ACTIVE' })
-      .select('name slug displayOrder')
+    const normalizedVertical = vertical?.toUpperCase();
+    const cacheKey = `tax:subs:${categoryId}:${normalizedVertical || 'all'}`;
+    return getOrLoad(cacheKey, async () => {
+    const subFilter: FilterQuery<typeof Subcategory> = { categoryId, status: 'ACTIVE' };
+    if (normalizedVertical) {
+      subFilter.$or = [
+        { verticals: normalizedVertical },
+        { verticals: 'ALL' },
+        { vertical: normalizedVertical },
+        { verticals: { $exists: false } },
+        { verticals: { $size: 0 } },
+      ];
+    }
+    let rows = await Subcategory.find(subFilter)
+      .select('name slug displayOrder vertical verticals')
       .sort({ displayOrder: 1, name: 1 })
       .lean();
 
@@ -1105,7 +1217,16 @@ export class SellerCatalogueService {
   }> {
     return getOrLoad('tax:medical-taxonomy', async () => {
     // 1. Fetch live active Medical categories from MongoDB Category collection
-    const dbCats = await Category.find({ vertical: 'MEDICAL', status: 'ACTIVE' })
+    const dbCats = await Category.find({
+      $or: [
+        { verticals: 'MEDICAL' },
+        { verticals: 'ALL' },
+        { vertical: 'MEDICAL' },
+        { code: 'MED' },
+        { slug: 'pharmacy-medicines' },
+      ],
+      status: 'ACTIVE',
+    })
       .sort({ displayOrder: 1, name: 1 })
       .lean();
 
@@ -1113,7 +1234,17 @@ export class SellerCatalogueService {
 
     if (dbCats.length > 0) {
       const catIds = dbCats.map((c) => c._id);
-      const dbSubs = await Subcategory.find({ categoryId: { $in: catIds }, status: 'ACTIVE' })
+      const dbSubs = await Subcategory.find({
+        categoryId: { $in: catIds },
+        $or: [
+          { verticals: 'MEDICAL' },
+          { verticals: 'ALL' },
+          { vertical: 'MEDICAL' },
+          { verticals: { $exists: false } },
+          { verticals: { $size: 0 } },
+        ],
+        status: 'ACTIVE',
+      })
         .sort({ displayOrder: 1, name: 1 })
         .lean();
 
@@ -1191,13 +1322,35 @@ export class SellerCatalogueService {
 
   static async listMasterProducts(
     sellerId: string,
-    query: PaginationQuery & { categoryId?: string; subcategoryId?: string },
+    query: PaginationQuery & { categoryId?: string; subcategoryId?: string; vertical?: string },
   ) {
     const { page, limit, skip } = parsePagination(query);
 
     const filter: FilterQuery<typeof MasterProduct> = { status: 'ACTIVE' };
     if (query.categoryId) filter.categoryId = query.categoryId;
     if (query.subcategoryId) filter.subcategoryId = query.subcategoryId;
+    if (query.vertical && query.vertical !== 'all') {
+      const v = query.vertical.toUpperCase();
+      if (v === 'BAKERY') {
+        filter.$or = [
+          { verticals: 'BAKERY' },
+          { vertical: 'BAKERY' },
+          { categoryName: { $regex: /bakery|cake|sweet|dessert/i } },
+        ];
+      } else if (v === 'FOOD') {
+        filter.$or = [
+          { verticals: 'FOOD' },
+          { vertical: 'FOOD' },
+          { vertical: { $exists: false } },
+        ];
+      } else {
+        filter.$or = [
+          { verticals: v },
+          { verticals: 'ALL' },
+          { vertical: v },
+        ];
+      }
+    }
     if (query.search?.trim()) {
       filter.$or = [
         { name: { $regex: query.search.trim(), $options: 'i' } },
@@ -1619,8 +1772,16 @@ export class SellerCatalogueService {
   ): Promise<SellerListingDetailDTO> {
     if (!Types.ObjectId.isValid(listingId)) throw new AppError('Product not found', 404);
 
-    const listing = await SellerListing.findOne({ _id: listingId, sellerId }).lean();
-    if (!listing) throw new AppError('Product not found', 404);
+    const listingDoc = await SellerListing.findOne({ _id: listingId, sellerId });
+    if (!listingDoc) throw new AppError('Product not found', 404);
+
+    if (listingDoc.isFoodProduct || (listingDoc as any).foodDetails != null) {
+      if (InventoryService.isEligibleForDailyReset(listingDoc)) {
+        await InventoryService.resetListingCapacity(listingDoc);
+      }
+    }
+
+    const listing = listingDoc.toObject();
 
     const product = await MasterProduct.findById(listing.masterProductId).lean();
     if (!product) throw new AppError('Product not found', 404);
@@ -1695,6 +1856,15 @@ export class SellerCatalogueService {
       master.festival ||
       master.seasonalSubcategory
     );
+    const isFood = Boolean(
+      (listing as any).vertical === 'FOOD' ||
+      (listing as any).isFoodProduct ||
+      master.vertical === 'FOOD' ||
+      (master as any).isFoodProduct ||
+      product.vertical === 'FOOD' ||
+      (product as any).isFoodProduct ||
+      (listing as any).foodDetails != null
+    );
 
     return {
       listing: {
@@ -1706,8 +1876,15 @@ export class SellerCatalogueService {
         sellingPricePaise: listing.sellingPricePaise,
         sellingPriceRupees: toRupees(listing.sellingPricePaise),
         unit: listing.unit || (customInfo as any)?.unitOfSale || undefined,
-        vertical: isSeasonal ? 'SEASONAL' : isMed ? 'MEDICAL' : 'KIRANA',
+        vertical: master.vertical || (isFood ? 'FOOD' : isSeasonal ? 'SEASONAL' : isMed ? 'MEDICAL' : 'KIRANA'),
         isMedicalProduct: isMed,
+        isSeasonalProduct: isSeasonal,
+        isFoodProduct: isFood,
+        dailyPreparationCapacity: (listing as any).dailyPreparationCapacity ?? (listing as any).remainingDailyCapacity ?? undefined,
+        remainingDailyCapacity: (listing as any).remainingDailyCapacity ?? undefined,
+        foodDetails: (listing as any).foodDetails || (master as any).foodDetails || undefined,
+        variants: (listing as any).variants?.length ? (listing as any).variants : (master as any).variants || [],
+        addonGroups: (listing as any).addonGroups?.length ? (listing as any).addonGroups : (master as any).addonGroups || [],
         mrpPaise: (customInfo as any)?.mrpPaise ?? listing.compareAtPricePaise ?? master.cataloguePricePaise,
         ...((customInfo as any)?.mrpPaise != null || listing.compareAtPricePaise != null
           ? {
@@ -1979,6 +2156,12 @@ export class SellerCatalogueService {
       isMedicalProduct: isMed,
       isSeasonalProduct: isSeasonal,
       isOtherProduct: Boolean((master as any).isOtherProduct || mergedProductInformation.isOtherProduct || (listing as any).isOtherProduct),
+      isFoodProduct: Boolean(listing.isFoodProduct || master.vertical === 'FOOD' || (master as any).productType === 'FOOD'),
+      dailyPreparationCapacity: listing.dailyPreparationCapacity ?? undefined,
+      remainingDailyCapacity: listing.remainingDailyCapacity ?? undefined,
+      variants: listing.variants ?? undefined,
+      addonGroups: listing.addonGroups ?? undefined,
+      foodDetails: listing.foodDetails ?? undefined,
       festival: master.festival || undefined,
       seasonalSubcategory: master.seasonalSubcategory || undefined,
       specifications: mergedProductInformation.specifications ?? undefined,
@@ -2065,6 +2248,10 @@ export class SellerCatalogueService {
       availability?: string;
       enabled?: boolean;
       stock?: number;
+      dailyPreparationCapacity?: number;
+      variants?: Array<any>;
+      addonGroups?: Array<any>;
+      foodDetails?: Record<string, any>;
       description?: string;
       notes?: string;
       attributes?: Array<{ attributeId: string; value: any }>;
@@ -2384,13 +2571,61 @@ export class SellerCatalogueService {
       listing.pendingNotes = null;
       listing.pendingAttributes = null;
       listing.pendingProductInformation = null;
-      if (listing.reviewStatus === 'UNDER_REVIEW') {
+      // Only restore APPROVED if this listing was already previously approved by an administrator
+      if (listing.reviewStatus === 'UNDER_REVIEW' && listing.reviewedAt) {
         listing.reviewStatus = 'APPROVED';
       }
     }
 
-    // Physical stock updates immediately and does NOT require review
-    if (patch.stock != null) {
+    // Physical stock or daily capacity updates immediately and does NOT require review
+    const isFoodListing = Boolean(
+      listing.isFoodProduct ||
+      master.vertical === 'FOOD' ||
+      (master as any).productType === 'FOOD' ||
+      (listing as any).foodDetails != null
+    );
+    if (isFoodListing) {
+      if (patch.dailyPreparationCapacity != null) {
+        const newCap = Math.max(0, Math.round(Number(patch.dailyPreparationCapacity) || 0));
+        const prevCap = listing.dailyPreparationCapacity ?? 0;
+        const diff = newCap - prevCap;
+        listing.dailyPreparationCapacity = newCap;
+
+        // If seller changes daily capacity (e.g. increases from 50 to 70), immediately update remaining capacity and stock
+        const currentRemaining = listing.remainingDailyCapacity ?? Math.max(0, (listing.stock || 0) - (listing.reserved || 0));
+        listing.remainingDailyCapacity = Math.max(0, currentRemaining + diff);
+        listing.stock = listing.remainingDailyCapacity + (listing.reserved || 0);
+
+        if (!listing.lastCapacityResetDate) {
+          listing.lastCapacityResetDate = istDayString();
+        }
+      }
+      if (patch.variants !== undefined) {
+        if (Array.isArray(patch.variants)) {
+          listing.variants = patch.variants.map((v: any) => {
+            const vCap = v.dailyPreparationCapacity ?? v.dailyCapacity;
+            return {
+              ...v,
+              dailyPreparationCapacity: vCap != null ? Number(vCap) : undefined,
+              remainingDailyCapacity:
+                v.remainingDailyCapacity != null
+                  ? Number(v.remainingDailyCapacity)
+                  : vCap != null
+                  ? Number(vCap)
+                  : undefined,
+            };
+          });
+        } else {
+          listing.variants = patch.variants;
+        }
+      }
+      if (patch.addonGroups !== undefined) {
+        listing.addonGroups = patch.addonGroups;
+      }
+      if (patch.foodDetails !== undefined) {
+        listing.foodDetails = patch.foodDetails;
+      }
+    } else if (patch.stock != null) {
       listing.stock = Math.max(0, Math.round(Number(patch.stock) || 0));
     }
 
@@ -2634,6 +2869,44 @@ export class SellerCatalogueService {
       rejectionReason: reasonText,
       deleted: true,
       message: 'Product rejected and removed from store',
+    };
+  }
+
+  /** Bulk approve or reject seller listings / price & unit reviews. */
+  static async bulkReviewListings(
+    listingIds: string[],
+    action: 'APPROVE' | 'REJECT',
+    reason?: string,
+  ): Promise<{
+    total: number;
+    successCount: number;
+    failedCount: number;
+    results: Array<{ id: string; success: boolean; error?: string }>;
+  }> {
+    let successCount = 0;
+    let failedCount = 0;
+    const results: Array<{ id: string; success: boolean; error?: string }> = [];
+
+    for (const id of listingIds) {
+      try {
+        if (action === 'APPROVE') {
+          await this.approveListing(id);
+        } else {
+          await this.rejectListing(id, reason || 'Bulk rejected by administrator');
+        }
+        successCount++;
+        results.push({ id, success: true });
+      } catch (err: any) {
+        failedCount++;
+        results.push({ id, success: false, error: err?.message || 'Failed to review listing' });
+      }
+    }
+
+    return {
+      total: listingIds.length,
+      successCount,
+      failedCount,
+      results,
     };
   }
 

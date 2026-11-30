@@ -1,14 +1,36 @@
 import mongoose, { Schema, Document, Types } from 'mongoose';
 import { ENTITY_STATUS, EntityStatus } from '../types';
 
-export type StoreVertical = 'KIRANA' | 'MEDICAL' | 'SEASONAL' | 'ALL';
+export const STORE_VERTICALS = [
+  'KIRANA',
+  'MEDICAL',
+  'FOOD',
+  'BAKERY',
+  'DAIRY',
+  'GIFTS_LIFESTYLE',
+  'STATIONERY',
+  'SEASONAL',
+  'FRESH_PRODUCE',
+  'MEAT_SEAFOOD',
+  'FASHION',
+  'FOOTWEAR',
+  'ELECTRONICS',
+  'BEAUTY',
+  'JEWELLERY',
+  'HOME_LIVING',
+  'OTHER',
+  'ALL',
+] as const;
+
+export type StoreVertical = string;
 
 export interface ICategory extends Document {
   name: string;
   slug: string;
-  /** Short uppercase code (2-6 chars) used as the SKU prefix, e.g. "FRESH". */
+  /** Short uppercase code (2-8 chars) used as the SKU prefix, e.g. "FRESH". */
   code: string;
   vertical: StoreVertical;
+  verticals?: StoreVertical[];
   festival?: string;
   description?: string;
   imageUrl?: string;
@@ -34,12 +56,16 @@ const CategorySchema = new Schema<ICategory>(
       uppercase: true,
       trim: true,
       minlength: 2,
-      maxlength: 6,
+      maxlength: 8,
     },
     vertical: {
       type: String,
-      enum: ['KIRANA', 'MEDICAL', 'SEASONAL', 'ALL'],
       default: 'KIRANA',
+      index: true,
+    },
+    verticals: {
+      type: [String],
+      default: ['KIRANA'],
       index: true,
     },
     festival: {
@@ -64,8 +90,20 @@ const CategorySchema = new Schema<ICategory>(
   { timestamps: true }
 );
 
+CategorySchema.pre('save', function (next) {
+  if (Array.isArray(this.verticals) && this.verticals.length > 0) {
+    if (!this.vertical || !this.verticals.includes(this.vertical)) {
+      this.vertical = this.verticals[0];
+    }
+  } else if (this.vertical) {
+    this.verticals = [this.vertical];
+  }
+  next();
+});
+
 CategorySchema.index({ name: 1 }, { unique: true });
 CategorySchema.index({ vertical: 1, status: 1, displayOrder: 1 });
+CategorySchema.index({ verticals: 1, status: 1, displayOrder: 1 });
 CategorySchema.index({ displayOrder: 1 });
 CategorySchema.index({ platformFeePercent: 1 });
 CategorySchema.index({ updatedAt: -1 });

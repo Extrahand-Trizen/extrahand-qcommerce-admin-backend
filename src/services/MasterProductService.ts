@@ -88,15 +88,38 @@ export class MasterProductService {
     if (query.subcategoryId && query.subcategoryId !== 'all') filter.subcategoryId = query.subcategoryId;
     if (query.productTypeId && query.productTypeId !== 'all') filter.productTypeId = query.productTypeId;
     if (query.vertical && query.vertical !== 'all') {
-      if (query.vertical.toUpperCase() === 'MEDICAL') {
-        andConditions.push({ $or: [{ vertical: 'MEDICAL' }, { isMedicalProduct: true }] });
-      } else if (query.vertical.toUpperCase() === 'KIRANA') {
+      const v = query.vertical.toUpperCase();
+      if (v === 'FOOD') {
+        andConditions.push({ $or: [{ verticals: 'FOOD' }, { vertical: 'FOOD' }, { isFoodProduct: true }] });
+      } else if (v === 'SEASONAL') {
+        andConditions.push({ $or: [{ verticals: 'SEASONAL' }, { vertical: 'SEASONAL' }, { isSeasonalProduct: true }] });
+      } else if (v === 'MEDICAL') {
+        andConditions.push({ $or: [{ verticals: 'MEDICAL' }, { vertical: 'MEDICAL' }, { isMedicalProduct: true }] });
+      } else if (v === 'KIRANA') {
         andConditions.push({
-          $and: [
-            { vertical: { $ne: 'MEDICAL' } },
-            { isMedicalProduct: { $ne: true } },
+          $or: [
+            { verticals: 'KIRANA' },
+            { vertical: 'KIRANA' },
+            {
+              $and: [
+                { vertical: { $exists: false } },
+                { isMedicalProduct: { $ne: true } },
+                { isFoodProduct: { $ne: true } },
+                { isSeasonalProduct: { $ne: true } },
+              ],
+            },
+            {
+              $and: [
+                { vertical: null },
+                { isMedicalProduct: { $ne: true } },
+                { isFoodProduct: { $ne: true } },
+                { isSeasonalProduct: { $ne: true } },
+              ],
+            },
           ],
         });
+      } else {
+        andConditions.push({ $or: [{ verticals: v }, { vertical: v }] });
       }
     }
     if (query.search?.trim()) {
@@ -220,7 +243,8 @@ export class MasterProductService {
     return { product: { ...(product as any), requestedByStore }, images };
   }
 
-  static async validateAttributes(productTypeId: string, attributes: ProductAttributeValue[]) {
+  static async validateAttributes(productTypeId: string | undefined, attributes: ProductAttributeValue[]) {
+    if (!productTypeId) return [];
     const mappings = await ProductTypeAttribute.find({ productTypeId }).populate('attributeId');
     const errors: string[] = [];
 
@@ -295,11 +319,13 @@ export class MasterProductService {
     const existingSku = await MasterProduct.findOne({ sku: productData.sku });
     if (existingSku) throw new AppError('SKU already exists', 409);
 
-    const attrErrors = await this.validateAttributes(
-      productData.productTypeId as string,
-      (productData.attributes || []) as ProductAttributeValue[]
-    );
-    if (attrErrors.length) throw new AppError('Validation failed', 400, attrErrors);
+    if (productData.productTypeId) {
+      const attrErrors = await this.validateAttributes(
+        productData.productTypeId as string,
+        (productData.attributes || []) as ProductAttributeValue[]
+      );
+      if (attrErrors.length) throw new AppError('Validation failed', 400, attrErrors);
+    }
 
     if ('productInformation' in productData) {
       productData.productInformation = normalizeProductInformation(productData.productInformation);
@@ -308,17 +334,17 @@ export class MasterProductService {
     if (productData.categoryId) {
       const cat = await Category.findById(productData.categoryId).select('vertical code').lean();
       if (cat) {
-        if (cat.vertical === 'MEDICAL' || cat.code === 'MED') {
-          productData.vertical = 'MEDICAL';
-          productData.isMedicalProduct = true;
-        } else if (cat.vertical === 'SEASONAL' || cat.code === 'FEST' || productData.isSeasonalProduct) {
-          productData.vertical = 'SEASONAL';
-          productData.isSeasonalProduct = true;
-        } else {
-          productData.vertical = 'KIRANA';
-          productData.isMedicalProduct = false;
-        }
+        const derivedVertical = (productData.vertical as string) || cat.vertical || 'KIRANA';
+        productData.vertical = derivedVertical;
+        productData.isMedicalProduct = derivedVertical === 'MEDICAL' || cat.code === 'MED';
+        productData.isSeasonalProduct = derivedVertical === 'SEASONAL' || cat.code === 'FEST' || Boolean(productData.isSeasonalProduct);
+        productData.isFoodProduct = derivedVertical === 'FOOD' || Boolean(cat.code?.startsWith('F_')) || cat.code === 'FOOD' || Boolean(productData.isFoodProduct);
       }
+    } else if (productData.vertical) {
+      const v = String(productData.vertical);
+      productData.isMedicalProduct = v === 'MEDICAL';
+      productData.isSeasonalProduct = v === 'SEASONAL';
+      productData.isFoodProduct = v === 'FOOD';
     }
 
     assertValidEntityStatus(productData.status);
@@ -378,9 +404,9 @@ export class MasterProductService {
     }
 
     const productTypeIdForValidation =
-      (productData.productTypeId as string) || product.productTypeId.toString();
+      (productData.productTypeId as string) || (product.productTypeId ? product.productTypeId.toString() : undefined);
 
-    if (productData.attributes) {
+    if (productData.attributes && productTypeIdForValidation) {
       const attrErrors = await this.validateAttributes(
         productTypeIdForValidation,
         productData.attributes as ProductAttributeValue[]
@@ -406,14 +432,17 @@ export class MasterProductService {
     if (productData.categoryId) {
       const cat = await Category.findById(productData.categoryId).select('vertical code').lean();
       if (cat) {
-        if (cat.vertical === 'MEDICAL' || cat.code === 'MED') {
-          productData.vertical = 'MEDICAL';
-          productData.isMedicalProduct = true;
-        } else {
-          productData.vertical = 'KIRANA';
-          productData.isMedicalProduct = false;
-        }
+        const derivedVertical = (productData.vertical as string) || cat.vertical || 'KIRANA';
+        productData.vertical = derivedVertical;
+        productData.isMedicalProduct = derivedVertical === 'MEDICAL' || cat.code === 'MED';
+        productData.isSeasonalProduct = derivedVertical === 'SEASONAL' || cat.code === 'FEST' || Boolean(productData.isSeasonalProduct);
+        productData.isFoodProduct = derivedVertical === 'FOOD' || Boolean(cat.code?.startsWith('F_')) || cat.code === 'FOOD' || Boolean(productData.isFoodProduct);
       }
+    } else if (productData.vertical) {
+      const v = String(productData.vertical);
+      productData.isMedicalProduct = v === 'MEDICAL';
+      productData.isSeasonalProduct = v === 'SEASONAL';
+      productData.isFoodProduct = v === 'FOOD';
     }
 
     Object.assign(product, productData, { updatedBy: userId });
