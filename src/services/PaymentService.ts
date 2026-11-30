@@ -2,6 +2,7 @@ import { env } from '../config/env';
 import logger from '../config/logger';
 import CustomerOrder from '../models/CustomerOrder';
 import { SellerLedgerService } from './SellerLedgerService';
+import { notifyCustomerRefundStatus } from './QcOrderNotificationService';
 
 export type RefundResult = {
   ok: boolean;
@@ -38,28 +39,49 @@ export async function issueOrderRefund(
   order.refunds.push({ amountPaise: order.amountPaise, reason, status: 'PENDING', at: now });
   await order.save();
 
+  void notifyCustomerRefundStatus({
+    customerUserId: order.userId,
+    orderId: String(order._id),
+    orderNumber: order.orderNumber,
+    amountPaise: order.amountPaise,
+    status: 'initiated',
+  });
+
   const result = await refundPayment({
     razorpayPaymentId: order.razorpayPaymentId,
     amountPaise: order.amountPaise,
-    notes: { orderNumber: order.orderNumber, reason: reason.toLowerCase() },
+    notes: { source: 'extramart', orderNumber: order.orderNumber, reason: reason.toLowerCase() },
   });
 
   const fresh = await CustomerOrder.findById(orderId);
   if (!fresh) return result;
-  const rec = [...fresh.refunds].reverse().find((r) => r.reason === reason && r.status === 'PENDING');
+  const rec = [...fresh.refunds].reverse().find((r) => r.reason === reason);
   if (!rec) return result;
   const providerStatus = String(result.status || '').toLowerCase();
-  rec.status = result.ok
-    ? ['processed', 'completed', 'refunded'].includes(providerStatus)
-      ? 'ISSUED'
-      : 'PENDING'
-    : 'FAILED';
+  const wasPending = rec.status === 'PENDING';
+  if (rec.status === 'PENDING') {
+    rec.status = result.ok
+      ? ['processed', 'completed', 'refunded'].includes(providerStatus)
+        ? 'ISSUED'
+        : 'PENDING'
+      : 'FAILED';
+  }
   if (result.refundId) rec.razorpayRefundId = result.refundId;
   if (result.ok && providerStatus && rec.status === 'PENDING') {
     rec.note = `Razorpay status: ${providerStatus}`;
   }
   if (!result.ok && result.reason) rec.note = result.reason;
   await fresh.save();
+  if (wasPending && (rec.status === 'ISSUED' || rec.status === 'FAILED')) {
+    void notifyCustomerRefundStatus({
+      customerUserId: fresh.userId,
+      orderId: String(fresh._id),
+      orderNumber: fresh.orderNumber,
+      refundId: rec.razorpayRefundId,
+      amountPaise: rec.amountPaise,
+      status: rec.status === 'ISSUED' ? 'processed' : 'failed',
+    });
+  }
   if (rec.status === 'ISSUED') {
     void SellerLedgerService.recordCancellationOrRefund(
       fresh._id,

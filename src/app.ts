@@ -29,6 +29,7 @@ import partnerPickupRoutes from './routes/partnerPickup';
 import partnerOrderRoutes from './routes/partnerOrders';
 import { serviceAuthMiddleware } from './middleware/serviceAuth';
 import { InternalAdminOrderController } from './controllers/InternalAdminOrderController';
+import { InternalRefundController } from './controllers/InternalRefundController';
 import { isPrivateSubdir, sanitizeUrlForLogging } from './utils/documentAccess';
 
 const app = express();
@@ -114,6 +115,12 @@ app.get('/api/v1/internal/admin/qcommerce/orders', InternalAdminOrderController.
 app.get('/api/v1/internal/admin/qcommerce/orders/:id', InternalAdminOrderController.getOrder);
 app.post('/api/v1/internal/admin/qcommerce/orders/:id/assign', InternalAdminOrderController.assignHelper);
 app.patch('/api/v1/internal/admin/qcommerce/orders/:id/status', InternalAdminOrderController.updateOrderStatus);
+
+app.post(
+  '/api/v1/internal/refunds/razorpay-status',
+  serviceAuthMiddleware,
+  InternalRefundController.updateRazorpayStatus,
+);
 
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/admin/dashboard', dashboardRoutes);

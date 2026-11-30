@@ -362,6 +362,54 @@ export async function notifyCustomerOrderCancelled(input: {
   ]);
 }
 
+export async function notifyCustomerRefundStatus(input: {
+  customerUserId: string;
+  orderId: string;
+  orderNumber: string;
+  refundId?: string;
+  amountPaise: number;
+  status: 'initiated' | 'processed' | 'failed';
+}): Promise<void> {
+  const customerUserId = String(input.customerUserId || '').trim();
+  if (!customerUserId) return;
+
+  const amount = (Number(input.amountPaise) / 100).toFixed(2);
+  const eventKey =
+    input.status === 'initiated'
+      ? 'REFUND_INITIATED'
+      : input.status === 'processed'
+        ? 'REFUND_PROCESSED'
+        : 'REFUND_FAILED';
+  const title =
+    input.status === 'initiated'
+      ? 'Refund initiated'
+      : input.status === 'processed'
+        ? 'Refund processed'
+        : 'Refund update';
+  const body =
+    input.status === 'initiated'
+      ? `Your refund of ₹${amount} for ExtraMart order ${input.orderNumber} has been initiated.`
+      : input.status === 'processed'
+        ? `Your refund of ₹${amount} for ExtraMart order ${input.orderNumber} has been processed.`
+        : `We couldn't process your refund of ₹${amount} for ExtraMart order ${input.orderNumber}. Please contact support.`;
+
+  await sendPushNotification({
+    userId: customerUserId,
+    title,
+    body,
+    eventKey,
+    recipientRole: 'customer',
+    data: {
+      orderId: input.orderId,
+      orderNumber: input.orderNumber,
+      refundId: input.refundId || '',
+      refundStatus: input.status,
+      eventKey,
+      flowType: 'EXTRAMART',
+    },
+  });
+}
+
 /**
  * Track B — tell the shopkeeper their shop was auto-paused after too many
  * rejected/missed orders. It reopens itself when the pause expires.
