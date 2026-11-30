@@ -42,6 +42,10 @@ export const envSchema = z.object({
   MINIO_SERVER_URL: z.string().optional(),
   MINIO_REGION_NAME: z.string().optional(),
   USER_SERVICE_URL: z.string().optional(),
+  /** Task Service URL for auto-assign and partner dispatch notifications */
+  TASK_SERVICE_URL: z.string().optional(),
+  /** Platform MongoDB URI where user/partner profiles are stored */
+  PLATFORM_MONGODB_URI: z.string().optional(),
   /** API Gateway — used to validate mobile Firebase tokens on customer routes. */
   API_GATEWAY_URL: z.string().optional(),
   QCOMMERCE_SERVICE_URL: z.string().url().default('http://localhost:4010'),
