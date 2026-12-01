@@ -17,12 +17,15 @@ import { discountForAmount } from '../utils/promotionMath';
 import {
   loadAnySellerListingMap,
   loadPreferredSellerListingMap,
+  resolveNearbyStorefrontSellers,
   resolveStorefrontSellerForLocation,
   STOREFRONT_LISTING_MATCH,
   SellerListingInfo,
   storefrontStoreDto,
   StorefrontSellerResolveResult,
 } from './storefront/storefrontListingQueries';
+import { withStorefrontListingIdentity } from './storefront/nearbyStorefrontCatalog';
+import { mergeNearbyStorefrontHomes } from './storefront/nearbyStorefrontHome';
 import {
   applyStorefrontListFilters,
   attachCategorySlugs,
@@ -105,6 +108,9 @@ export type StoreProduct = {
   storeAcceptingOrders?: boolean;
   storeUnavailableReason?: string;
   storePauseUntil?: string;
+  listingId?: string;
+  sellerId?: string;
+  shopName?: string;
   stock?: number;
   availableQuantity?: number;
   lifespanValue?: number;
@@ -142,22 +148,25 @@ export type StoreCategoryGroup = {
   }>;
 };
 
+export type StorefrontHomeStore = {
+  sellerId: string;
+  shopName: string;
+  shopCity?: string;
+  distanceKm?: number;
+  acceptingOrders?: boolean;
+  unavailableReason?: string;
+  pauseUntil?: string;
+};
+
 export type StoreHomePayload = {
   /** Whether a store currently delivers to the customer's location. */
   serviceable: boolean;
   /** Whether customer location (or explicit sellerId) was used for resolution. */
   locationUsed?: boolean;
-  /** Which store this storefront is showing — the client MUST echo `store.sellerId`
-   *  back as `?sellerId=` on cart + checkout so the order is pinned correctly. */
-  store: {
-    sellerId: string;
-    shopName: string;
-    shopCity?: string;
-    distanceKm?: number;
-    acceptingOrders?: boolean;
-    unavailableReason?: string;
-    pauseUntil?: string;
-  } | null;
+  /** Nearest store for legacy consumers; nearby-home products carry their own seller identity. */
+  store: StorefrontHomeStore | null;
+  /** All active, approved nearby stores when the nearby home endpoint is used. */
+  stores?: StorefrontHomeStore[];
   categories: Array<{ id: string; label: string; imageUrl: string }>;
   bestsellers: StoreProduct[];
   freshPicks: StoreProduct[];
@@ -897,6 +906,73 @@ export class StorefrontService {
     };
   }
 
+  /**
+   * List products from every active, approved nearby seller. Pagination is
+   * applied independently to each store so each listing keeps its seller price.
+   */
+  static async listNearbyProducts(query: {
+    page?: number;
+    limit?: number;
+    search?: string;
+    categorySlug?: string;
+    subcategorySlug?: string;
+    productTypeSlug?: string;
+    brands?: string;
+    minPrice?: string | number;
+    maxPrice?: string | number;
+    lat?: number;
+    lng?: number;
+  }) {
+    if (query.lat == null || query.lng == null) {
+      throw new AppError('Customer latitude and longitude are required', 400, {
+        code: 'LOCATION_REQUIRED',
+      });
+    }
+
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(query.limit) || 20));
+    const nearbySellers = await resolveNearbyStorefrontSellers(query.lat, query.lng);
+    const storeResults = await Promise.all(
+      nearbySellers.map(async (seller) => {
+        const result = await this.listProducts({
+          ...query,
+          sellerId: seller.sellerId.toString(),
+          page,
+          limit,
+        });
+        const operational = await resolveStoreOperationalState(seller.sellerId);
+        const store = {
+          sellerId: seller.sellerId.toString(),
+          shopName: seller.shopName,
+          shopCity: seller.shopCity,
+          distanceKm: seller.distanceKm,
+          ...operational,
+          page: result.page,
+          limit: result.limit,
+          total: result.total,
+          totalPages: result.totalPages,
+        };
+        return {
+          store,
+          items: result.items.map((product) =>
+            withStorefrontListingIdentity(product, store.sellerId, store.shopName),
+          ),
+        };
+      }),
+    );
+
+    const items = storeResults.flatMap((result) => result.items);
+    return {
+      serviceable: nearbySellers.length > 0,
+      locationUsed: true,
+      page,
+      limit,
+      totalListings: storeResults.reduce((total, result) => total + result.store.total, 0),
+      stores: storeResults.map((result) => result.store),
+      items,
+    };
+  }
+
   static async getProductBySlug(slug: string, query: StorefrontQuery = {}): Promise<StoreProductDetailPayload> {
     const resolved = await resolveStorefrontSellerForLocation(query);
     if (!resolved.serviceable || !resolved.sellerId) {
@@ -1132,6 +1208,29 @@ export class StorefrontService {
       popular: mapSection(popularRows),
       recommended: mapSection(recommendedRows),
     } satisfies StoreHomePayload;
+  }
+
+  static async getNearbyHome(query: StorefrontQuery = {}): Promise<StoreHomePayload> {
+    if (query.lat == null || query.lng == null) {
+      throw new AppError('Customer latitude and longitude are required', 400, {
+        code: 'LOCATION_REQUIRED',
+      });
+    }
+
+    const sellers = await resolveNearbyStorefrontSellers(query.lat, query.lng);
+    const homes = await Promise.all(
+      sellers.map((seller) =>
+        this.getHome({
+          lat: query.lat,
+          lng: query.lng,
+          pinCode: query.pinCode,
+          city: query.city,
+          sellerId: seller.sellerId.toString(),
+        }),
+      ),
+    );
+
+    return mergeNearbyStorefrontHomes(homes);
   }
 
   /** Sidebar rails for a subcategory PLP — active catalogue product types. */

@@ -50,6 +50,14 @@ router.get('/store/home', async (req: Request, res: Response, next: NextFunction
   }
 });
 
+router.get('/store/home/nearby', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    return success(res, await StorefrontService.getNearbyHome(readStorefrontQuery(req)));
+  } catch (e) {
+    next(e);
+  }
+});
+
 router.get('/store/categories', async (req: Request, res: Response, next: NextFunction) => {
   try {
     return success(
@@ -85,6 +93,30 @@ router.get('/store/products', async (req: Request, res: Response, next: NextFunc
     return success(
       res,
       await StorefrontService.listProducts({
+        ...location,
+        page: q.page != null ? Number(q.page) : undefined,
+        limit: q.limit != null ? Number(q.limit) : undefined,
+        search: typeof q.search === 'string' ? q.search : undefined,
+        categorySlug: typeof q.categorySlug === 'string' ? q.categorySlug : undefined,
+        subcategorySlug: typeof q.subcategorySlug === 'string' ? q.subcategorySlug : undefined,
+        productTypeSlug: typeof q.productTypeSlug === 'string' ? q.productTypeSlug : undefined,
+        brands: typeof q.brands === 'string' ? q.brands : undefined,
+        minPrice: q.minPrice != null ? Number(q.minPrice) : undefined,
+        maxPrice: q.maxPrice != null ? Number(q.maxPrice) : undefined,
+      }),
+    );
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.get('/store/products/nearby', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const location = readStorefrontQuery(req);
+    const q = req.query;
+    return success(
+      res,
+      await StorefrontService.listNearbyProducts({
         ...location,
         page: q.page != null ? Number(q.page) : undefined,
         limit: q.limit != null ? Number(q.limit) : undefined,

@@ -39,6 +39,13 @@ export type StorefrontSellerResolveResult = {
   distanceKm?: number;
 };
 
+export type NearbyStorefrontSeller = {
+  sellerId: Types.ObjectId;
+  shopName: string;
+  shopCity?: string;
+  distanceKm: number;
+};
+
 const SEED_STOREFRONT_SELLER_USER_ID = 'seed-default-seller';
 
 const LISTING_COLLECTION = () => SellerListing.collection.name;
@@ -261,6 +268,76 @@ function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): nu
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
   return 2 * 6371 * Math.asin(Math.sqrt(a));
+}
+
+/**
+ * Return every active, approved seller inside the existing storefront radius.
+ * Unlike the single-store resolver, this deliberately does not choose a winner.
+ */
+export async function resolveNearbyStorefrontSellers(
+  lat: number,
+  lng: number,
+): Promise<NearbyStorefrontSeller[]> {
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    throw new AppError('lat/lng out of range', 400, { code: 'INVALID_COORDINATES' });
+  }
+
+  const onboardings = await SellerOnboarding.find({ status: 'APPROVED' })
+    .select('sellerId latitude longitude city shopName')
+    .lean();
+  const sellerIds = onboardings.map((row) => row.sellerId);
+  if (!sellerIds.length) return [];
+
+  const activeSellers = await Seller.find({
+    _id: { $in: sellerIds },
+    status: 'ACTIVE',
+    userId: { $ne: SEED_STOREFRONT_SELLER_USER_ID },
+  })
+    .select('_id fullName')
+    .lean();
+  const activeById = new Map(activeSellers.map((seller) => [seller._id.toString(), seller]));
+  const radiusKm = Math.max(0.1, env.STOREFRONT_SERVICE_RADIUS_KM || 3.5);
+  const candidates: NearbyStorefrontSeller[] = [];
+
+  for (const onboarding of onboardings) {
+    const seller = activeById.get(onboarding.sellerId.toString());
+    if (
+      !seller ||
+      typeof onboarding.latitude !== 'number' ||
+      typeof onboarding.longitude !== 'number' ||
+      !Number.isFinite(onboarding.latitude) ||
+      !Number.isFinite(onboarding.longitude) ||
+      onboarding.latitude < -90 ||
+      onboarding.latitude > 90 ||
+      onboarding.longitude < -180 ||
+      onboarding.longitude > 180
+    ) {
+      continue;
+    }
+
+    const distanceKm = haversineKm(lat, lng, onboarding.latitude, onboarding.longitude);
+    if (distanceKm > radiusKm) continue;
+
+    candidates.push({
+      sellerId: onboarding.sellerId,
+      shopName: onboarding.shopName?.trim() || seller.fullName?.trim() || 'Grocery store',
+      shopCity: onboarding.city?.trim() || undefined,
+      distanceKm: Math.round(distanceKm * 10) / 10,
+    });
+  }
+
+  return candidates.sort(
+    (a, b) =>
+      a.distanceKm - b.distanceKm ||
+      a.sellerId.toString().localeCompare(b.sellerId.toString()),
+  );
 }
 
 export function parseCoord(value: unknown): number | undefined {
