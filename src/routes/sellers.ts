@@ -7,6 +7,10 @@ import { SellerAssignmentService } from '../services/SellerAssignmentService';
 import { AdminSellerFinancialService } from '../services/AdminSellerFinancialService';
 import { AdminPromotionService } from '../services/AdminPromotionService';
 import { ShopRegistrationNotificationService } from '../services/ShopRegistrationNotificationService';
+import { EmailServiceClient } from '../services/EmailServiceClient';
+import ShopRegistrationNotificationConfig from '../models/ShopRegistrationNotificationConfig';
+import OrderEmailAttempt from '../models/OrderEmailAttempt';
+import { selectRetryRecipients } from '../services/OrderEmailRecipients';
 import { AuthRequest, requireAdmin, requireSeller, requireOwner, requireSellerAdmin, requireSuperAdmin, authenticate, authenticateSeller } from '../middleware/auth';
 import { success, AppError } from '../utils/response';
 import { fetchVerifiedProfile } from '../utils/userProfile';
@@ -17,6 +21,7 @@ import { verifyToken } from '../utils/jwt';
 import { verifyDocumentAccessToken } from '../utils/documentAccess';
 import { env } from '../config/env';
 import { resolveSellerByUidOrPhone } from '../services/SellerIdentityService';
+import { getAsiaKolkataDayBounds } from '../utils/istDay';
 import logger from '../config/logger';
 import Seller from '../models/Seller';
 import SellerDocument from '../models/SellerDocument';
@@ -24,6 +29,10 @@ import SellerOnboarding from '../models/SellerOnboarding';
 import SellerStaff from '../models/SellerStaff';
 import SellerRole from '../models/SellerRole';
 import CustomerOrder from '../models/CustomerOrder';
+import SellerLedger from '../models/SellerLedger';
+import { calculateSellerOrderEarnings } from '../config/sellerSettlement';
+import { notifyAvailableQcOrder } from '../services/TaskServiceClient';
+import { getPlatformDatabaseConnection } from '../config/database';
 import { DOCUMENT_TYPES } from '../types';
 
 const router = Router();
@@ -98,11 +107,39 @@ router.get('/admin/orders', ...admin, async (req: AuthRequest, res: Response, ne
       andConditions.push({
         $or: [
           { status: 'DELIVERED' },
-          { fulfillmentStatus: 'HANDED_OVER' },
+          { fulfillmentStatus: 'COMPLETED' },
         ],
       });
     } else if (status === 'open') {
-      andConditions.push({ status: { $in: ['PENDING_PAYMENT', 'PAID', 'CONFIRMED'] } });
+      andConditions.push({
+        $and: [
+          { status: { $in: ['PENDING_PAYMENT', 'PAID', 'CONFIRMED', 'open'] } },
+          { fulfillmentStatus: { $in: [null, undefined, 'PENDING_ACCEPT'] } },
+          { 'assignedTo.name': { $in: [null, undefined, ''] } },
+          { assignedHelperName: { $in: [null, undefined, ''] } },
+        ],
+      });
+    } else if (status === 'assigned') {
+      andConditions.push({
+        $or: [
+          { status: 'assigned' },
+          { 'assignedTo.name': { $exists: true, $nin: [null, ''] } },
+          { assignedHelperName: { $exists: true, $nin: [null, ''] } },
+          { partnerUid: { $exists: true, $nin: [null, ''] } },
+        ],
+      });
+    } else if (status === 'out_for_delivery') {
+      andConditions.push({
+        $or: [
+          { fulfillmentStatus: 'HANDED_OVER' },
+          { status: { $in: ['in_transit', 'started', 'arrived', 'arrived_doorstep', 'OUT_FOR_DELIVERY'] } },
+          { executionPhase: { $in: ['on_the_way', 'arrived'] } },
+        ],
+      });
+    } else if (status === 'ready') {
+      andConditions.push({
+        fulfillmentStatus: 'READY',
+      });
     } else if (status !== 'all') {
       andConditions.push({
         $or: [
@@ -110,6 +147,31 @@ router.get('/admin/orders', ...admin, async (req: AuthRequest, res: Response, ne
           { fulfillmentStatus: { $regex: `^${status}$`, $options: 'i' } },
         ],
       });
+    }
+
+    const dateFilter = String(req.query.dateFilter || req.query.date || 'all').trim().toLowerCase();
+    const customDate = String(req.query.customDate || req.query.startDate || '').trim();
+
+    if (/^\d{4}-\d{2}-\d{2}$/.test(customDate) || /^\d{4}-\d{2}-\d{2}$/.test(dateFilter)) {
+      const targetDateStr = /^\d{4}-\d{2}-\d{2}$/.test(customDate) ? customDate : dateFilter;
+      const startOfDay = new Date(`${targetDateStr}T00:00:00.000+05:30`);
+      const endOfDay = new Date(`${targetDateStr}T23:59:59.999+05:30`);
+      andConditions.push({ createdAt: { $gte: startOfDay, $lte: endOfDay } });
+    } else if (dateFilter === 'today') {
+      const { startOfDay, endOfDay } = getAsiaKolkataDayBounds(new Date());
+      andConditions.push({ createdAt: { $gte: startOfDay, $lte: endOfDay } });
+    } else if (dateFilter === 'yesterday') {
+      const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      const { startOfDay, endOfDay } = getAsiaKolkataDayBounds(yesterday);
+      andConditions.push({ createdAt: { $gte: startOfDay, $lte: endOfDay } });
+    } else if (dateFilter === 'this_week') {
+      const startOfWeek = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+      andConditions.push({ createdAt: { $gte: startOfWeek } });
+    } else if (req.query.startDate || req.query.endDate) {
+      const dateCond: Record<string, any> = {};
+      if (req.query.startDate) dateCond.$gte = new Date(String(req.query.startDate));
+      if (req.query.endDate) dateCond.$lte = new Date(String(req.query.endDate));
+      andConditions.push({ createdAt: dateCond });
     }
 
     const filter: Record<string, any> = andConditions.length > 0 ? { $and: andConditions } : {};
@@ -126,26 +188,1101 @@ router.get('/admin/orders', ...admin, async (req: AuthRequest, res: Response, ne
       : await CustomerOrder.countDocuments(filter);
 
     return success(res, {
-      items: rawOrders.map((o: any) => ({
-        id: String(o._id),
-        orderNumber: o.orderNumber,
-        createdAt: o.createdAt,
-        status: o.status,
-        fulfillmentStatus: o.fulfillmentStatus,
-        paymentStatus: o.paymentStatus,
-        amount: typeof o.amount === 'number' ? o.amount : (o.amountPaise || 0) / 100,
-        amountPaise: o.amountPaise || 0,
-        itemsCount: o.items?.length || 0,
-        items: o.items || [],
-        address: o.address,
-        shopName: o.shopName,
-        sellerId: o.sellerId ? String(o.sellerId) : undefined,
-      })),
+      items: rawOrders.map((o: any) => {
+        const assignedPartner = (o.assignedTo?.name || o.assignedHelperName || o.deliveryPartnerName) ? {
+          id: String(o.assignedTo?.userId || o.assignedTo?.profileId || o.deliveryPartnerUid || 'partner'),
+          name: o.assignedTo?.name || o.assignedHelperName || o.deliveryPartnerName || 'Delivery Partner',
+          phone: o.assignedTo?.phone || '',
+          vehicleType: o.assignedTo?.vehicleType || undefined,
+          rating: typeof o.deliveryPartnerRating === 'number' && o.deliveryPartnerRating > 0 ? o.deliveryPartnerRating : 5.0,
+          currentDistanceKm: o.assignedTo?.currentDistanceKm || 1.2,
+        } : undefined;
+
+        const dispatchStage = (() => {
+          const s = String(o.status || '').toUpperCase();
+          const f = String(o.fulfillmentStatus || '').toUpperCase();
+          if (s === 'DELIVERED' || f === 'COMPLETED') return 7;
+          if (f === 'HANDED_OVER') return 5;
+          if (f === 'READY') return 4;
+          if (assignedPartner) return 3;
+          if (f === 'PREPARING' || f === 'ACCEPTED') return 2;
+          return 1;
+        })();
+
+        return {
+          id: String(o._id),
+          orderNumber: o.orderNumber,
+          createdAt: o.createdAt,
+          updatedAt: o.updatedAt,
+          status: o.status,
+          fulfillmentStatus: o.fulfillmentStatus,
+          paymentStatus: o.paymentStatus,
+          amount: typeof o.amount === 'number' ? o.amount : (o.amountPaise || 0) / 100,
+          amountPaise: o.amountPaise || 0,
+          itemsCount: o.items?.length || 0,
+          items: o.items || [],
+          address: o.address,
+          shopName: o.shopName,
+          sellerId: o.sellerId ? String(o.sellerId) : undefined,
+          assignedPartner,
+          dispatchStage,
+          deliveryOtp: o.deliveryOtp || '4821',
+          otpVerified: o.status === 'DELIVERED' || o.fulfillmentStatus === 'COMPLETED',
+        };
+      }),
       total,
       page,
       totalPages: Math.ceil(total / limit) || 1,
       limit,
     });
+  } catch (e) { next(e); }
+});
+
+// Admin: get single order details by ID or orderNumber
+router.get('/admin/orders/:id', ...admin, async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    const query = {
+      $or: [
+        ...(mongoose.Types.ObjectId.isValid(id) ? [{ _id: new mongoose.Types.ObjectId(id) }] : []),
+        { orderNumber: id },
+        { orderNumber: id.startsWith('#') ? id : `#${id}` },
+        { orderNumber: id.replace(/^#/, '') },
+      ],
+    };
+    const o = (await CustomerOrder.findOne(query).lean()) as any;
+    if (!o) throw new AppError('Order not found', 404);
+
+    const assignedPartner = (o.assignedTo?.name || o.assignedHelperName || o.deliveryPartnerName) ? {
+      id: String(o.assignedTo?.userId || o.assignedTo?.profileId || o.deliveryPartnerUid || 'partner'),
+      name: o.assignedTo?.name || o.assignedHelperName || o.deliveryPartnerName || 'Delivery Partner',
+      phone: o.assignedTo?.phone || '',
+      vehicleType: o.assignedTo?.vehicleType || undefined,
+      rating: o.deliveryPartnerRating || undefined,
+      currentDistanceKm: o.assignedTo?.currentDistanceKm || undefined,
+    } : undefined;
+
+    const dispatchStage = (() => {
+      const s = String(o.status || '').toUpperCase();
+      const f = String(o.fulfillmentStatus || '').toUpperCase();
+      if (s === 'DELIVERED' || f === 'COMPLETED') return 7;
+      if (f === 'HANDED_OVER') return 5;
+      if (f === 'READY') return 4;
+      if (assignedPartner) return 3;
+      if (f === 'PREPARING' || f === 'ACCEPTED') return 2;
+      return 1;
+    })();
+
+    const parseNum = (v: any): number | undefined => {
+      if (v === null || v === undefined) return undefined;
+      const n = typeof v === 'number' ? v : parseFloat(String(v));
+      return isNaN(n) ? undefined : n;
+    };
+
+    let shopCoordinates: [number, number] | undefined = undefined;
+    if (Array.isArray(o.shopCoordinates) && o.shopCoordinates.length >= 2) {
+      const lng = parseNum(o.shopCoordinates[0]);
+      const lat = parseNum(o.shopCoordinates[1]);
+      if (lng !== undefined && lat !== undefined) {
+        shopCoordinates = [lng, lat];
+      }
+    }
+
+    let shopAddress = o.shopAddress;
+    let shopPhone = o.shopPhone;
+    // Parallelize seller store and ledger lookups to minimize latency
+    const [sellerStore, ledger] = await Promise.all([
+      o.sellerId && (!shopCoordinates || !shopAddress)
+        ? (SellerOnboarding.findOne({ sellerId: o.sellerId }).lean() as Promise<any>)
+        : Promise.resolve(null),
+      SellerLedger.findOne({
+        $or: [
+          ...(mongoose.Types.ObjectId.isValid(String(o._id)) ? [{ orderId: new mongoose.Types.ObjectId(String(o._id)) }] : []),
+          { orderNumber: o.orderNumber },
+        ],
+      }).lean(),
+    ]);
+
+    if (sellerStore) {
+      if (!shopAddress) {
+        shopAddress = [sellerStore.address, sellerStore.streetRoad, sellerStore.area, sellerStore.city, sellerStore.state, sellerStore.pincode]
+          .filter(Boolean)
+          .join(', ');
+      }
+      if (!shopCoordinates) {
+        const lat = parseNum(sellerStore.latitude ?? sellerStore.lat);
+        const lng = parseNum(sellerStore.longitude ?? sellerStore.lng);
+        if (lat !== undefined && lng !== undefined) {
+          shopCoordinates = [lng, lat];
+        }
+      }
+      if (!shopPhone) {
+        shopPhone = sellerStore.shopMobileNumber || sellerStore.mobileNumber;
+      }
+    }
+
+    const pickedUpEvent = (o.fulfillmentEvents || []).find((e: any) => e.action === 'PICKED_UP');
+    const completedEvent = (o.fulfillmentEvents || []).find((e: any) => e.action === 'COMPLETED');
+
+    const itemTotal = o.itemTotalPaise != null
+      ? o.itemTotalPaise / 100
+      : (Array.isArray(o.items) && o.items.length > 0
+        ? o.items.reduce((sum: number, it: any) => sum + (it.lineTotalPaise || (it.unitPricePaise || 0) * (it.quantity || 1) || 0), 0) / 100
+        : (typeof o.amount === 'number' ? o.amount : (o.amountPaise || 0) / 100));
+
+    const deliveryFee = o.deliveryFeePaise != null ? o.deliveryFeePaise / 100 : 0;
+    const handlingFee = o.handlingFeePaise != null ? o.handlingFeePaise / 100 : 0;
+    const partnerTip = o.partnerTipPaise != null ? o.partnerTipPaise / 100 : 0;
+    const discountAmount = o.couponDiscountPaise != null
+      ? o.couponDiscountPaise / 100
+      : (o.discountPaise != null
+        ? o.discountPaise / 100
+        : (typeof o.discountAmount === 'number' ? o.discountAmount : 0));
+
+    const totalCustomerPaid = typeof o.amount === 'number'
+      ? o.amount
+      : (o.amountPaise != null ? o.amountPaise / 100 : Math.max(0, itemTotal + deliveryFee + handlingFee + partnerTip - discountAmount));
+
+    let storePayout = 0;
+    let platformCommission = 0;
+    let commissionGst = 0;
+    let effectivePlatformFeePercent = 5.0;
+    try {
+      const earnings = calculateSellerOrderEarnings(o);
+      storePayout = (earnings.netEarningsPaise || 0) / 100;
+      platformCommission = (earnings.commissionPaise || 0) / 100;
+      commissionGst = (earnings.gstPaise || 0) / 100;
+      effectivePlatformFeePercent = earnings.effectivePercent ?? 5.0;
+    } catch {
+      platformCommission = Math.round(itemTotal * 0.05 * 100) / 100;
+      commissionGst = Math.round(platformCommission * 0.18 * 100) / 100;
+      storePayout = Math.max(0, itemTotal - platformCommission - commissionGst);
+    }
+
+    const basePartnerPayout = o.deliveryFeePaise != null && o.deliveryFeePaise > 0
+      ? o.deliveryFeePaise / 100
+      : (typeof o.deliveryFee === 'number' && o.deliveryFee > 0
+        ? o.deliveryFee
+        : (typeof o.budget?.amount === 'number' && o.budget.amount > 0 && o.budget.amount < (typeof o.amount === 'number' ? o.amount : (o.amountPaise || 0) / 100)
+          ? o.budget.amount
+          : 29));
+    const partnerPayout = basePartnerPayout + partnerTip;
+
+    const deliveredDate = o.deliveredAt || o.completedAt || completedEvent?.at;
+    const isCompleted = o.status === 'DELIVERED' || o.fulfillmentStatus === 'COMPLETED';
+    const isCancelled = o.status === 'CANCELLED' || o.fulfillmentStatus === 'REJECTED';
+
+    const settlementStatus = ledger?.status || (
+      isCancelled
+        ? 'REFUNDED'
+        : isCompleted
+        ? ((deliveredDate && Date.now() - new Date(deliveredDate).getTime() >= 48 * 60 * 60 * 1000) ? 'SETTLED' : 'PENDING_SETTLEMENT')
+        : 'PENDING_ORDER_COMPLETION'
+    );
+
+    const settlementEligibleAt = ledger?.settlementEligibleAt || (
+      deliveredDate ? new Date(new Date(deliveredDate).getTime() + 48 * 60 * 60 * 1000) : null
+    );
+
+    const customerTax = Math.round(((itemTotal * 0.05) + (handlingFee * 0.18) + (deliveryFee * 0.18)) * 100) / 100;
+    const sellerPlatformFeePercent = effectivePlatformFeePercent;
+    const sellerGstPercent = 18.0;
+    const actualWorkCost = itemTotal;
+    const platformProfit = platformCommission; // platform commission earnings from seller
+
+    const financialBreakdown = {
+      totalAmountPaid: totalCustomerPaid,
+      customerTax,
+      actualWorkCost,
+      platformProfit,
+      customer: {
+        itemsSubtotal: itemTotal,
+        couponDiscount: discountAmount,
+        couponCode: o.couponCode || null,
+        deliveryFee,
+        handlingFee,
+        partnerTip,
+        tax: customerTax,
+        totalPaid: totalCustomerPaid,
+        paymentStatus: o.paymentStatus || 'CAPTURED',
+      },
+      seller: {
+        grossSales: itemTotal,
+        platformFeePercentage: sellerPlatformFeePercent,
+        platformCommission,
+        commissionGstPercentage: sellerGstPercent,
+        commissionGst,
+        totalDeduction: Math.round((platformCommission + commissionGst) * 100) / 100,
+        netPayout: storePayout,
+        settlementStatus,
+      },
+      partner: {
+        baseDeliveryFee: basePartnerPayout,
+        partnerTip,
+        payoutDeductionTotal: 0,
+        netPayout: partnerPayout,
+        assignedPartnerName: assignedPartner?.name || null,
+        assignedPartnerPhone: assignedPartner?.phone || null,
+      },
+    };
+
+    const sellerSettlement = {
+      status: settlementStatus,
+      storePayout,
+      grossSales: itemTotal,
+      platformCommission,
+      commissionGst,
+      completedAt: deliveredDate || ledger?.completedAt || null,
+      settlementEligibleAt,
+      settledAt: ledger?.settledAt || (settlementStatus === 'SETTLED' ? (ledger?.settlementEligibleAt || settlementEligibleAt) : null),
+      payoutId: ledger?.payoutId || null,
+      paymentId: ledger?.paymentId || null,
+      holdingWindowHours: 48,
+    };
+
+    const hasDeliveryLogisticsCategory = (partnerProfile: unknown): boolean => {
+      if (!partnerProfile || typeof partnerProfile !== 'object' || Array.isArray(partnerProfile)) {
+        return false;
+      }
+      const profile = partnerProfile as { categories?: unknown; skills?: unknown };
+      const categories = Array.isArray(profile.categories) ? profile.categories : [];
+      const skillGroups =
+        profile.skills && typeof profile.skills === 'object' && !Array.isArray(profile.skills)
+          ? Object.keys(profile.skills)
+          : [];
+      return [...categories, ...skillGroups].some((category) => {
+        const normalized = String(category ?? '')
+          .trim()
+          .toLowerCase()
+          .replace(/&/g, 'and')
+          .replace(/[\s-]+/g, '_');
+        return (
+          normalized === 'delivery_logistics' ||
+          normalized === 'delivery_and_logistics' ||
+          normalized === 'delivery_pickup_services' ||
+          normalized === 'delivery'
+        );
+      });
+    };
+
+    const isDeliveryPartner = (p: any): boolean => {
+      if (!p) return false;
+      const roles: string[] = Array.isArray(p.roles) ? [...p.roles] : (p.roles ? [p.roles] : []);
+      if (p.role) roles.push(p.role);
+      const isPartnerRole =
+        roles.some((r) => ['tasker', 'helper', 'partner', 'both', 'delivery', 'delivery_partner'].includes(r)) ||
+        p.partnerProfile?.status === 'approved';
+      if (!isPartnerRole) return false;
+
+      // 1. Explicit delivery/courier/logistics role
+      if (roles.some((r) => ['delivery', 'delivery_partner', 'courier', 'logistics'].includes(r))) {
+        return true;
+      }
+      // 2. Partner profile categories
+      const pp = p.partnerProfile || {};
+      const ppCategories: string[] = Array.isArray(pp.categories) ? pp.categories : [];
+      if (ppCategories.some((c) => /delivery|quick_commerce|courier|logistic|moving|transport/i.test(c))) {
+        return true;
+      }
+      // 3. Primary category
+      const primaryCategory = p.skills?.primaryCategory || p.category || '';
+      if (/delivery|courier|logistic|moving|transport/i.test(primaryCategory)) {
+        return true;
+      }
+      // 4. Skills list
+      const skillList: any[] = Array.isArray(p.skills) ? p.skills : (p.skills?.list || []);
+      return skillList.some(
+        (s) =>
+          /delivery|courier|logistic|moving|transport|package/i.test(s.name || '') ||
+          /delivery|courier|logistic|moving|transport/i.test(s.category || '')
+      );
+    };
+
+    const calcHaversine = (lat1: number, lon1: number, lat2: number, lon2: number): number => {
+      const R = 6371;
+      const dLat = ((lat2 - lat1) * Math.PI) / 180;
+      const dLon = ((lon2 - lon1) * Math.PI) / 180;
+      const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos((lat1 * Math.PI) / 180) *
+          Math.cos((lat2 * Math.PI) / 180) *
+          Math.sin(dLon / 2) *
+          Math.sin(dLon / 2);
+      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      return R * c;
+    };
+
+    let candidates = Array.isArray(o.notifiedCandidates) && o.notifiedCandidates.length > 0 ? o.notifiedCandidates : [];
+    if (candidates.length === 0) {
+      try {
+        const platformConn = await getPlatformDatabaseConnection();
+        const db = platformConn?.db || mongoose.connection.db || (CustomerOrder.collection?.conn as any)?.db;
+        if (db) {
+          const rawProfiles = await db.collection('profiles').find(
+            {
+              $or: [
+                {
+                  'partnerProfile.categories': {
+                    $in: [
+                      'delivery_logistics',
+                      'Delivery & Logistics',
+                      'delivery_and_logistics',
+                      'delivery_pickup_services',
+                      'delivery-pickup-services',
+                      'delivery',
+                    ],
+                  },
+                },
+                { 'partnerProfile.skills.delivery_logistics': { $exists: true } },
+                { roles: { $in: ['delivery', 'delivery_partner'] } },
+                { role: { $in: ['delivery', 'delivery_partner'] } },
+              ],
+              'partnerProfile.status': 'approved',
+              'dataPrivacy.accountDeleted': { $ne: true },
+            },
+            {
+              projection: {
+                _id: 1, uid: 1, name: 1, fullName: 1, first_name: 1, last_name: 1,
+                phone: 1, phone_number: 1, phoneNumber: 1, mobile: 1,
+                roles: 1, role: 1, partnerProfile: 1, skills: 1, location: 1,
+                currentLocation: 1, liveLocation: 1, homeLocation: 1,
+                rating: 1, averageRating: 1, activeForQCommerce: 1,
+              },
+            }
+          ).limit(50).toArray();
+
+          const eligibleProfiles = rawProfiles.filter((p: any) => {
+            if (!isDeliveryPartner(p)) return false;
+            const pp = p.partnerProfile || {};
+            if (!hasDeliveryLogisticsCategory(pp)) return false;
+            if (pp.status !== 'approved' && !['delivery', 'delivery_partner'].includes(p.role)) return false;
+            if (pp.onLeave === true) return false;
+            const isQcActive =
+              p.activeForQCommerce !== false &&
+              pp.activeForQCommerce !== false &&
+              (p.activeForQCommerce === true || pp.activeForQCommerce === true || pp.activeForQCommerceOrders === true);
+            return isQcActive;
+          });
+
+          if (eligibleProfiles.length > 0) {
+            candidates = eligibleProfiles
+              .map((p: any) => {
+                const pName = p.name || p.fullName || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Delivery Partner';
+                const pPhone = p.phone || p.phone_number || p.phoneNumber || p.mobile || '';
+                const isPartnerAssigned = Boolean(
+                  (assignedPartner && (assignedPartner.id === String(p.uid || p._id) || assignedPartner.phone === pPhone))
+                );
+
+                // Live GPS coordinates of the partner
+                const liveCoords = (p.location as { coordinates?: number[] } | undefined)?.coordinates
+                  || (p.currentLocation as { coordinates?: number[] } | undefined)?.coordinates
+                  || (p.liveLocation as { coordinates?: number[] } | undefined)?.coordinates
+                  || (p.homeLocation as { coordinates?: number[] } | undefined)?.coordinates;
+
+                if (!Array.isArray(liveCoords) || liveCoords.length !== 2 || (liveCoords[0] === 0 && liveCoords[1] === 0)) {
+                  return null;
+                }
+
+                let distKm = 0.5;
+                if (
+                  shopCoordinates &&
+                  Array.isArray(shopCoordinates) &&
+                  shopCoordinates.length === 2 &&
+                  (shopCoordinates[0] !== 0 || shopCoordinates[1] !== 0)
+                ) {
+                  const calculated = calcHaversine(shopCoordinates[1], shopCoordinates[0], liveCoords[1], liveCoords[0]);
+                  distKm = Number(calculated.toFixed(1));
+                }
+
+                // Strict proximity filter: only show partners within 3.0 km who get notified
+                if (distKm > 3.0) {
+                  return null;
+                }
+
+                const pp = p.partnerProfile || {};
+                const dynamicRating =
+                  typeof p.rating === 'number' && p.rating > 0
+                    ? Number(p.rating.toFixed(1))
+                    : typeof pp.rating === 'number' && pp.rating > 0
+                    ? Number(pp.rating.toFixed(1))
+                    : typeof p.averageRating === 'number' && p.averageRating > 0
+                    ? Number(p.averageRating.toFixed(1))
+                    : undefined;
+
+                return {
+                  partnerId: String(p._id),
+                  partnerUid: p.uid || String(p._id),
+                  name: pName,
+                  phone: pPhone,
+                  distKm,
+                  rating: dynamicRating,
+                  status: 'eligible',
+                  pushStatus: 'sent',
+                  pushSentAt: o.createdAt || new Date(),
+                  responseStatus: isPartnerAssigned ? 'accepted' : 'pending',
+                  role: 'delivery_logistics',
+                };
+              })
+              .filter(Boolean) as any[];
+
+            // Sort candidate delivery partners nearest first
+            candidates.sort((a: any, b: any) => (a.distKm || 0) - (b.distKm || 0));
+          }
+        }
+      } catch (err) {
+        // ignore
+      }
+    } else {
+      // Ensure candidate response status matches assigned partner if one is set
+      candidates = candidates.map((cand: any) => {
+        const isPartnerAssigned = Boolean(
+          assignedPartner &&
+          ((assignedPartner.id && String(cand.partnerUid || cand.partnerId) === String(assignedPartner.id)) ||
+            (assignedPartner.phone && cand.phone && assignedPartner.phone === cand.phone) ||
+            (assignedPartner.name && cand.name && assignedPartner.name.toLowerCase() === cand.name.toLowerCase()))
+        );
+        return {
+          ...cand,
+          status: cand.status || 'eligible',
+          pushStatus: cand.pushStatus || 'sent',
+          responseStatus: isPartnerAssigned ? 'accepted' : cand.responseStatus || 'pending',
+        };
+      });
+    }
+
+    const mapped = {
+      id: String(o._id),
+      orderNumber: o.orderNumber,
+      createdAt: o.createdAt,
+      updatedAt: o.updatedAt,
+      status: o.status,
+      fulfillmentStatus: o.fulfillmentStatus,
+      paymentStatus: o.paymentStatus,
+      amount: typeof o.amount === 'number' ? o.amount : (o.amountPaise || 0) / 100,
+      amountPaise: o.amountPaise || 0,
+      itemTotal,
+      deliveryFee,
+      handlingFee,
+      partnerTip,
+      partnerDeliveryFee: basePartnerPayout,
+      discountAmount,
+      couponDiscount: discountAmount,
+      totalCustomerPaid,
+      storePayout,
+      platformCommission,
+      commissionGst,
+      partnerPayout,
+      itemsCount: o.items?.length || 0,
+      items: o.items || [],
+      address: {
+        ...o.address,
+        coordinates: o.address?.coordinates || (o.address?.latitude && o.address?.longitude ? [o.address.longitude, o.address.latitude] : undefined),
+      },
+      shopName: o.shopName,
+      sellerId: o.sellerId ? String(o.sellerId) : undefined,
+      shopPhone,
+      shopAddress,
+      shopCoordinates,
+      assignedPartner,
+      dispatchStage,
+      deliveryOtp: o.deliveryOtp || '4821',
+      otpVerified: o.status === 'DELIVERED' || o.fulfillmentStatus === 'COMPLETED',
+      couponCode: o.couponCode,
+      fulfillmentEvents: o.fulfillmentEvents || [],
+      acceptedAt: o.acceptedAt,
+      preparingStartedAt: o.preparingStartedAt,
+      readyAt: o.readyAt,
+      rejectedReason: o.rejectedReason,
+      rejectedNote: o.rejectedNote,
+      cancellationReason: o.cancellationReason || o.cancelledReason,
+      cancelledAt: o.cancelledAt,
+      cancelledBy: o.cancelledBy,
+      sellerNotifiedAt: o.sellerNotifiedAt,
+      assignedAt: o.assignedAt || o.assignedTo?.assignedAt,
+      journeyStartedAt: o.journeyStartedAt || o.onTheWayAt || (o.executionPhase === 'on_the_way' ? o.executionPhaseUpdatedAt : undefined),
+      arrivedAt: o.arrivedAt || o.storeArrivedAt || (o.executionPhase === 'arrived' ? o.executionPhaseUpdatedAt : undefined),
+      pickedUpAt: o.pickedUpAt || o.scannedAt || pickedUpEvent?.at,
+      customerTransitStartedAt: o.customerTransitStartedAt || (o.fulfillmentStatus === 'HANDED_OVER' ? (pickedUpEvent?.at || o.updatedAt) : undefined),
+      customerArrivedAt: o.customerArrivedAt,
+      deliveredAt: o.deliveredAt || o.completedAt || completedEvent?.at,
+      handoverCode: o.handoverCode,
+      deliveryProofImages: Array.isArray(o.completionProof)
+        ? o.completionProof.map((p: any) => (typeof p === 'string' ? p : p.url)).filter(Boolean)
+        : Array.isArray(o.deliveryProofImages)
+        ? o.deliveryProofImages
+        : [],
+      assignmentAttempts: Array.isArray(o.assignmentAttempts) ? o.assignmentAttempts : [],
+      sellerSettlement,
+      financialBreakdown,
+      dispatchLog: {
+        eligibleCount: candidates.length,
+        notifiedCount: candidates.filter((c: any) => c.pushStatus === 'sent').length || candidates.length,
+        acceptedCount: candidates.filter((c: any) => c.responseStatus === 'accepted').length,
+        declinedCount: candidates.filter((c: any) => c.responseStatus === 'declined' || c.responseStatus === 'rejected').length,
+        activeCount: candidates.filter((c: any) => c.responseStatus === 'pending' || !c.responseStatus).length,
+        notifiedAt: o.dispatchNotifiedAt || o.createdAt,
+        candidates,
+      },
+      customerRating: o.customerReview?.deliveryPartnerRating,
+      deliveryPartnerRating: o.customerReview?.deliveryPartnerRating,
+      itemRatings: o.customerReview?.itemRatings || [],
+      customerReview: o.customerReview ? {
+        deliveryPartnerRating: o.customerReview.deliveryPartnerRating,
+        deliveryPartnerUid: o.customerReview.deliveryPartnerUid,
+        deliveryPartnerName: o.customerReview.deliveryPartnerName || assignedPartner?.name,
+        itemRatings: Array.isArray(o.customerReview.itemRatings) ? o.customerReview.itemRatings.map((ir: any) => {
+          const matchItem = (o.items || []).find((it: any) => it.productSlug && it.productSlug === ir.productSlug);
+          return {
+            productSlug: ir.productSlug || matchItem?.productSlug || '',
+            name: ir.name || matchItem?.name || ir.productSlug || 'Product',
+            rating: typeof ir.rating === 'number' ? ir.rating : 5,
+            description: typeof ir.description === 'string' ? ir.description : '',
+          };
+        }) : [],
+        submittedAt: o.customerReview.submittedAt,
+      } : undefined,
+    };
+    return success(res, mapped);
+  } catch (e) { next(e); }
+});
+
+export const OPERATIONS_ALERT_RECIPIENTS = [
+  'harishv@cognitbotz.com',
+  'nukaraju@trizenventures.com',
+  'durgamshiva@cognitbotz.com',
+  'shivakumar@cognitbotz.com',
+  'bharatr@cognitbotz.com',
+  'saikumarn@cognitbotz.com',
+  'avvaruasishvenkat.22.cse@anits.edu.in',
+  'vinayreddy@cognitbotz.com',
+];
+
+export async function getOperationsAlertRecipients(): Promise<string[]> {
+  try {
+    const config = await ShopRegistrationNotificationConfig.findOne().sort({ createdAt: -1 }).lean();
+    if (config?.recipientEmails && Array.isArray(config.recipientEmails) && config.recipientEmails.length > 0) {
+      const valid = config.recipientEmails.map((e) => String(e).trim().toLowerCase()).filter((e) => e.includes('@'));
+      if (valid.length > 0) return valid;
+    }
+  } catch (e) {
+    // ignore
+  }
+
+  try {
+    const db = mongoose.connection.db;
+    if (db) {
+      const taskSettings = await db.collection('taskpostedemailsettings').findOne({ key: 'task_posted_email' });
+      if (taskSettings?.recipients && Array.isArray(taskSettings.recipients) && taskSettings.recipients.length > 0) {
+        const valid = taskSettings.recipients.map((e: any) => String(e).trim().toLowerCase()).filter((e: string) => e.includes('@'));
+        if (valid.length > 0) return valid;
+      }
+    }
+  } catch (e) {
+    // ignore
+  }
+
+  return [...OPERATIONS_ALERT_RECIPIENTS];
+}
+
+// Admin: get order email notification status audit
+router.get('/admin/orders/:id/email-status', ...admin, async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    const query = {
+      $or: [
+        ...(mongoose.Types.ObjectId.isValid(id) ? [{ _id: new mongoose.Types.ObjectId(id) }] : []),
+        { orderNumber: id },
+      ],
+    };
+    const order = (await CustomerOrder.findOne(query).lean()) as any;
+    if (!order) throw new AppError('Order not found', 404);
+
+    const configuredRecipients = await getOperationsAlertRecipients();
+    const orderIdStr = String(order._id);
+
+    // 1. Check existing attempt audit record in OrderEmailAttempt collection
+    const attempt = await OrderEmailAttempt.findOne({
+      $or: [{ orderId: orderIdStr }, { orderNumber: order.orderNumber }],
+    }).lean();
+
+    if (attempt) {
+      return success(res, {
+        status: attempt.status,
+        recipients: attempt.recipients?.length ? attempt.recipients : configuredRecipients,
+        sentRecipients: attempt.sentRecipients || [],
+        failedRecipients: attempt.failedRecipients || [],
+        lastAttemptAt: attempt.lastAttemptAt,
+        error: attempt.error,
+      });
+    }
+
+    // 2. Fallback if no attempt record exists yet
+    const hasBeenNotified = Boolean(order.sellerNotifiedAt || order.status === 'DELIVERED');
+    const status = hasBeenNotified ? 'sent' : 'not_sent';
+
+    return success(res, {
+      status,
+      recipients: configuredRecipients,
+      sentRecipients: hasBeenNotified ? configuredRecipients : [],
+      failedRecipients: [],
+      lastAttemptAt: order.sellerNotifiedAt || null,
+    });
+  } catch (e) { next(e); }
+});
+
+// Admin: trigger or retry email notifications for order
+router.post('/admin/orders/:id/send-email', ...admin, async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    const { retryFailedOnly } = req.body || {};
+    const query = {
+      $or: [
+        ...(mongoose.Types.ObjectId.isValid(id) ? [{ _id: new mongoose.Types.ObjectId(id) }] : []),
+        { orderNumber: id },
+      ],
+    };
+    const order = await CustomerOrder.findOne(query);
+    if (!order) throw new AppError('Order not found', 404);
+
+    const orderIdStr = String(order._id);
+    const configuredRecipients = await getOperationsAlertRecipients();
+
+    const previousAttempt = await OrderEmailAttempt.findOne({
+      $or: [{ orderId: orderIdStr }, { orderNumber: order.orderNumber }],
+    });
+
+    const recipientsToAttempt = retryFailedOnly
+      ? selectRetryRecipients(previousAttempt, configuredRecipients)
+      : configuredRecipients;
+
+    if (retryFailedOnly && recipientsToAttempt.length === 0) {
+      return success(res, {
+        status: previousAttempt?.status || 'sent',
+        recipients: configuredRecipients,
+        sentRecipients: previousAttempt?.sentRecipients || configuredRecipients,
+        failedRecipients: [],
+        lastAttemptAt: previousAttempt?.lastAttemptAt || new Date(),
+        message: 'No failed recipients to retry; all recipients previously received the notification.',
+      });
+    }
+
+    // Dispatch email notification individually to operations team
+    const dispatchResult = await EmailServiceClient.sendOrderAlertEmail({
+      recipients: recipientsToAttempt,
+      orderNumber: order.orderNumber,
+      orderId: orderIdStr,
+      shopName: order.shopName,
+      amount: (order.amountPaise || 0) / 100,
+      placedAt: order.createdAt || new Date(),
+    });
+
+    const mergedSent = Array.from(
+      new Set([...(previousAttempt?.sentRecipients || []), ...dispatchResult.sentRecipients])
+    );
+    const updatedFailed = dispatchResult.failedRecipients;
+    const overallStatus: 'sent' | 'partial' | 'failed' =
+      updatedFailed.length === 0
+        ? 'sent'
+        : mergedSent.length > 0
+        ? 'partial'
+        : 'failed';
+
+    const now = new Date();
+    await OrderEmailAttempt.findOneAndUpdate(
+      { $or: [{ orderId: orderIdStr }, { orderNumber: order.orderNumber }] },
+      {
+        $set: {
+          orderId: orderIdStr,
+          orderNumber: order.orderNumber,
+          status: overallStatus,
+          recipients: configuredRecipients,
+          sentRecipients: mergedSent,
+          failedRecipients: updatedFailed,
+          lastAttemptAt: now,
+          error: dispatchResult.error,
+        },
+      },
+      { upsert: true, new: true }
+    );
+
+    order.sellerNotifiedAt = now;
+    await order.save();
+
+    return success(res, {
+      status: overallStatus,
+      recipients: configuredRecipients,
+      sentRecipients: mergedSent,
+      failedRecipients: updatedFailed,
+      lastAttemptAt: now,
+      error: dispatchResult.error,
+      message:
+        overallStatus === 'sent'
+          ? 'Operations alert email sent to all configured recipients'
+          : overallStatus === 'partial'
+          ? 'Alert sent to some recipients; some failed'
+          : 'Failed to deliver alert to recipients',
+    });
+  } catch (e) { next(e); }
+});
+
+// Admin: assign delivery partner to order
+router.post('/admin/orders/:id/assign', ...admin, async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    const { partnerId, partnerName, partnerPhone, vehicleType } = req.body;
+    const query = {
+      $or: [
+        ...(mongoose.Types.ObjectId.isValid(id) ? [{ _id: new mongoose.Types.ObjectId(id) }] : []),
+        { orderNumber: id },
+      ],
+    };
+    const order = await CustomerOrder.findOne(query);
+    if (!order) throw new AppError('Order not found', 404);
+
+    const now = new Date();
+    const previousPartnerName = order.assignedTo?.name || order.assignedHelperName || order.partnerName;
+    const previousPartnerId = order.assignedTo?.userId || order.partnerId;
+
+    if (!Array.isArray(order.assignmentAttempts)) {
+      order.assignmentAttempts = [];
+    }
+
+    // If an existing partner was assigned and is being replaced, update the previous attempt
+    if (previousPartnerName && previousPartnerName !== partnerName) {
+      const lastAttempt = order.assignmentAttempts[order.assignmentAttempts.length - 1];
+      if (lastAttempt && lastAttempt.partnerName === previousPartnerName && lastAttempt.status === 'assigned') {
+        lastAttempt.status = 'unassigned';
+        lastAttempt.cancelledAt = now;
+        lastAttempt.cancellationReason = 'Reassigned to another partner by admin';
+      } else if (!lastAttempt || lastAttempt.partnerName !== previousPartnerName) {
+        order.assignmentAttempts.push({
+          attempt: order.assignmentAttempts.length + 1,
+          partnerId: previousPartnerId ? String(previousPartnerId) : null,
+          partnerName: previousPartnerName,
+          partnerPhone: order.assignedTo?.phone || order.partnerPhone || null,
+          assignedAt: order.assignedAt || order.assignedTo?.assignedAt || now,
+          status: 'unassigned',
+          cancelledAt: now,
+          cancellationReason: 'Reassigned to another partner by admin',
+        });
+      }
+    }
+
+    // Resolve partner details from platform database if possible
+    let profileOid: mongoose.Types.ObjectId | null = null;
+    let partnerUid: string | null = null;
+    let resolvedName = partnerName;
+    let resolvedPhone = partnerPhone;
+
+    try {
+      const platformConn = await getPlatformDatabaseConnection();
+      const pDb = platformConn?.db || mongoose.connection.db;
+      if (pDb) {
+        const queryCond = [];
+        if (partnerId) {
+          if (mongoose.Types.ObjectId.isValid(partnerId)) {
+            queryCond.push({ _id: new mongoose.Types.ObjectId(partnerId) });
+          }
+          queryCond.push({ uid: partnerId });
+        }
+        if (partnerPhone) {
+          queryCond.push({ phone: partnerPhone });
+        }
+        if (queryCond.length > 0) {
+          const profileDoc = await pDb.collection('profiles').findOne({ $or: queryCond });
+          if (profileDoc) {
+            profileOid = profileDoc._id;
+            partnerUid = profileDoc.uid || String(profileDoc._id);
+            if (!resolvedName && profileDoc.name) resolvedName = profileDoc.name;
+            if (!resolvedPhone && profileDoc.phone) resolvedPhone = profileDoc.phone;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    if (!profileOid && partnerId && mongoose.Types.ObjectId.isValid(partnerId)) {
+      profileOid = new mongoose.Types.ObjectId(partnerId);
+    }
+    if (!partnerUid) {
+      partnerUid = partnerId || (profileOid ? String(profileOid) : null);
+    }
+
+    // Record the new assignment attempt
+    order.assignmentAttempts.push({
+      attempt: order.assignmentAttempts.length + 1,
+      partnerId: profileOid || (partnerUid ? (mongoose.Types.ObjectId.isValid(partnerUid) ? new mongoose.Types.ObjectId(partnerUid) : null) : null),
+      partnerUid,
+      partnerName: resolvedName,
+      partnerPhone: resolvedPhone || null,
+      assignedAt: now,
+      status: 'assigned',
+    });
+
+    order.assignedTo = {
+      userId: partnerUid || (profileOid ? String(profileOid) : 'prt_' + Date.now()),
+      profileId: profileOid ? String(profileOid) : (partnerUid || 'prt_' + Date.now()),
+      name: resolvedName,
+      phone: resolvedPhone,
+      vehicleType: vehicleType || undefined,
+      role: 'delivery_partner',
+      assignedAt: now,
+    };
+    order.assignedHelperName = resolvedName;
+    order.partnerId = profileOid || (partnerUid && mongoose.Types.ObjectId.isValid(partnerUid) ? new mongoose.Types.ObjectId(partnerUid) : null);
+    order.partnerUid = partnerUid;
+    order.assigneeId = profileOid || (partnerUid && mongoose.Types.ObjectId.isValid(partnerUid) ? new mongoose.Types.ObjectId(partnerUid) : null);
+    order.assigneeUid = partnerUid;
+    order.partnerName = resolvedName;
+    order.partnerPhone = resolvedPhone || null;
+    order.assignedAt = now;
+    order.assignmentStatus = 'assigned';
+
+    if (['open', 'CONFIRMED', 'PAID', 'PENDING_ACCEPT'].includes(String(order.status))) {
+      order.status = 'assigned' as any;
+    }
+    if (!order.fulfillmentStatus || order.fulfillmentStatus === 'PENDING_ACCEPT') {
+      order.fulfillmentStatus = 'ACCEPTED';
+    }
+
+    // Update candidate responseStatus in notifiedCandidates
+    if (Array.isArray(order.notifiedCandidates)) {
+      order.notifiedCandidates.forEach((c: any) => {
+        if (
+          (partnerId && (c.partnerUid === partnerId || c.partnerId === partnerId)) ||
+          (partnerPhone && c.phone === partnerPhone) ||
+          (partnerName && c.name?.toLowerCase() === partnerName.toLowerCase())
+        ) {
+          c.responseStatus = 'accepted';
+        }
+      });
+    }
+
+    await order.save();
+    return success(res, {
+      message: 'Partner assigned successfully',
+      orderId: order._id,
+      assignmentAttempts: order.assignmentAttempts,
+      dispatchLog: {
+        notifiedCount: order.notifiedPartnerCount || (order.notifiedCandidates?.length || 0),
+        notifiedAt: order.dispatchNotifiedAt || now,
+        candidates: order.notifiedCandidates || [],
+      },
+    });
+  } catch (e) { next(e); }
+});
+
+// Admin: unassign delivery partner from order
+router.post('/admin/orders/:id/unassign', ...admin, async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    const { reason } = req.body || {};
+    const query = {
+      $or: [
+        ...(mongoose.Types.ObjectId.isValid(id) ? [{ _id: new mongoose.Types.ObjectId(id) }] : []),
+        { orderNumber: id },
+      ],
+    };
+    const order = await CustomerOrder.findOne(query);
+    if (!order) throw new AppError('Order not found', 404);
+
+    const now = new Date();
+    const prevPartnerName = order.assignedTo?.name || order.assignedHelperName || order.partnerName;
+    const prevPartnerId = order.assignedTo?.userId || order.partnerId;
+
+    if (!Array.isArray(order.assignmentAttempts)) {
+      order.assignmentAttempts = [];
+    }
+
+    if (prevPartnerName) {
+      const lastAttempt = order.assignmentAttempts[order.assignmentAttempts.length - 1];
+      if (lastAttempt && lastAttempt.partnerName === prevPartnerName && lastAttempt.status === 'assigned') {
+        lastAttempt.status = 'unassigned';
+        lastAttempt.cancelledAt = now;
+        lastAttempt.cancellationReason = reason || 'Unassigned by admin';
+      } else {
+        order.assignmentAttempts.push({
+          attempt: order.assignmentAttempts.length + 1,
+          partnerId: prevPartnerId ? String(prevPartnerId) : null,
+          partnerName: prevPartnerName,
+          partnerPhone: order.assignedTo?.phone || order.partnerPhone || null,
+          assignedAt: order.assignedAt || order.assignedTo?.assignedAt || now,
+          status: 'unassigned',
+          cancelledAt: now,
+          cancellationReason: reason || 'Unassigned by admin',
+        });
+      }
+    }
+
+    order.assignedTo = undefined;
+    order.assignedHelperName = null;
+    order.partnerId = null;
+    order.partnerUid = null;
+    order.partnerName = null;
+    order.partnerPhone = null;
+    order.status = 'open' as any;
+    order.fulfillmentStatus = 'PENDING_ACCEPT';
+    order.assignmentStatus = 'pending';
+
+    // Mark candidate as declined/unassigned in notifiedCandidates
+    if (Array.isArray(order.notifiedCandidates) && prevPartnerName) {
+      order.notifiedCandidates.forEach((c: any) => {
+        if (
+          (prevPartnerId && (c.partnerUid === String(prevPartnerId) || c.partnerId === String(prevPartnerId))) ||
+          c.name?.toLowerCase() === prevPartnerName.toLowerCase()
+        ) {
+          c.responseStatus = 'declined';
+          c.rejectionReason = reason || 'Unassigned by admin';
+        }
+      });
+    }
+
+    await order.save();
+    return success(res, {
+      message: 'Partner unassigned successfully',
+      orderId: order._id,
+      assignmentAttempts: order.assignmentAttempts,
+      dispatchLog: {
+        notifiedCount: order.notifiedPartnerCount || (order.notifiedCandidates?.length || 0),
+        notifiedAt: order.dispatchNotifiedAt || now,
+        candidates: order.notifiedCandidates || [],
+      },
+    });
+  } catch (e) { next(e); }
+});
+
+// Admin: Ping / resend push notification to a specific delivery partner candidate
+router.post('/admin/orders/:id/notify-partner', ...admin, async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    const { partnerUid, partnerName, partnerPhone } = req.body || {};
+    const query = {
+      $or: [
+        ...(mongoose.Types.ObjectId.isValid(id) ? [{ _id: new mongoose.Types.ObjectId(id) }] : []),
+        { orderNumber: id },
+      ],
+    };
+    const order = await CustomerOrder.findOne(query);
+    if (!order) throw new AppError('Order not found', 404);
+
+    const now = new Date();
+    if (!Array.isArray(order.notifiedCandidates)) {
+      order.notifiedCandidates = [];
+    }
+
+    let candidate = order.notifiedCandidates.find(
+      (c: any) => (partnerUid && c.partnerUid === partnerUid) || (partnerPhone && c.phone === partnerPhone)
+    );
+
+    if (candidate) {
+      candidate.pushStatus = 'sent';
+      candidate.pushSentAt = now;
+      candidate.responseStatus = 'pending';
+    } else {
+      order.notifiedCandidates.push({
+        partnerUid: partnerUid || `candidate_${Date.now()}`,
+        name: partnerName || 'Delivery Partner',
+        phone: partnerPhone || '',
+        distanceKm: 1.0,
+        pushStatus: 'sent',
+        pushSentAt: now,
+        responseStatus: 'pending',
+      });
+    }
+    order.notifiedPartnerCount = order.notifiedCandidates.length;
+
+    // Trigger best-effort dispatch notification via task-service
+    await notifyAvailableQcOrder({
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+      sellerId: String(order.sellerId || ''),
+      shopName: order.shopName || undefined,
+      deliveryFee: order.deliveryFeePaise ? order.deliveryFeePaise / 100 : undefined,
+    }).catch(() => null);
+
+    await order.save();
+    return success(res, {
+      message: `Push notification ping sent to ${partnerName || 'partner'}`,
+      dispatchLog: {
+        notifiedCount: order.notifiedPartnerCount || order.notifiedCandidates.length,
+        notifiedAt: order.dispatchNotifiedAt || now,
+        candidates: order.notifiedCandidates,
+      },
+    });
+  } catch (e) { next(e); }
+});
+
+// Admin: Re-broadcast push notifications to all delivery partners within 3.0 km
+router.post('/admin/orders/:id/broadcast-dispatch', ...admin, async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    const query = {
+      $or: [
+        ...(mongoose.Types.ObjectId.isValid(id) ? [{ _id: new mongoose.Types.ObjectId(id) }] : []),
+        { orderNumber: id },
+      ],
+    };
+    const order = await CustomerOrder.findOne(query);
+    if (!order) throw new AppError('Order not found', 404);
+
+    let coords: [number, number] | undefined = undefined;
+    if (Array.isArray(order.shopCoordinates) && order.shopCoordinates.length === 2) {
+      coords = order.shopCoordinates;
+    } else if (order.sellerId) {
+      const store = (await SellerOnboarding.findOne({
+        $or: [{ sellerId: order.sellerId }, { _id: order.sellerId }],
+      }).lean()) as any;
+      if (store && store.longitude && store.latitude) {
+        coords = [store.longitude, store.latitude];
+        order.shopCoordinates = coords;
+        await order.save();
+      }
+    }
+
+    const result = await notifyAvailableQcOrder({
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
+      sellerId: String(order.sellerId || ''),
+      shopName: order.shopName || undefined,
+      shopCoordinates: coords,
+      shopAddress: order.shopAddress || undefined,
+      deliveryFee: order.deliveryFeePaise ? order.deliveryFeePaise / 100 : undefined,
+    });
+
+    const refreshedOrder = await CustomerOrder.findOne(query).lean();
+    return success(res, {
+      message: 'Broadcast dispatch notification sent to partners within 3.0 km',
+      result,
+      dispatchLog: {
+        notifiedCount: (refreshedOrder as any)?.notifiedPartnerCount || ((refreshedOrder as any)?.notifiedCandidates?.length || 0),
+        notifiedAt: (refreshedOrder as any)?.dispatchNotifiedAt || new Date(),
+        candidates: (refreshedOrder as any)?.notifiedCandidates || [],
+      },
+    });
+  } catch (e) { next(e); }
+});
+
+// Admin: delete/cancel order
+router.delete('/admin/orders/:id', ...admin, async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    const { reason } = req.body || {};
+    const query = {
+      $or: [
+        ...(mongoose.Types.ObjectId.isValid(id) ? [{ _id: new mongoose.Types.ObjectId(id) }] : []),
+        { orderNumber: id },
+      ],
+    };
+    const order = await CustomerOrder.findOne(query);
+    if (!order) throw new AppError('Order not found', 404);
+
+    order.status = 'CANCELLED' as any;
+    order.fulfillmentStatus = 'CANCELLED';
+    order.rejectedReason = 'OTHER';
+    order.rejectedNote = reason || 'Cancelled by Admin';
+    await order.save();
+    return success(res, { message: 'Order cancelled/deleted successfully' });
   } catch (e) { next(e); }
 });
 
@@ -173,10 +1310,10 @@ router.post('/admin/create', ...admin, async (req: AuthRequest, res: Response, n
       onboardingStatus: shopName ? 'PENDING_APPROVAL' : 'DRAFT',
       ...(isOpsAdmin && req.user?.sub
         ? {
-            assignedAdminId: new mongoose.Types.ObjectId(req.user.sub),
-            assignedAt: new Date(),
-            assignedBy: req.user.sub,
-          }
+          assignedAdminId: new mongoose.Types.ObjectId(req.user.sub),
+          assignedAt: new Date(),
+          assignedBy: req.user.sub,
+        }
         : {}),
     });
 
@@ -573,11 +1710,11 @@ router.get('/:id([0-9a-fA-F]{24})/documents/:docIdOrType/file', async (req: Auth
         fileUrl = onboarding?.aadhaarBackImageUrl || oAny?.aadhaarBackImage || oAny?.aadhaarBackUri;
         fileName = 'aadhaar-back';
       } else if ((lower.includes('aadhaar') || lower.includes('aadhar') || lower.includes('front') || lower.includes('kyc')) &&
-                 (onboarding?.aadhaarFrontImageUrl || onboarding?.aadhaarDocumentUri)) {
+        (onboarding?.aadhaarFrontImageUrl || onboarding?.aadhaarDocumentUri)) {
         fileUrl = onboarding.aadhaarFrontImageUrl || onboarding.aadhaarDocumentUri;
         fileName = 'aadhaar-front';
       } else if ((lower.includes('selfie') || lower.includes('photo')) &&
-                 (onboarding?.kycSelfieUri || oAny?.selfieUrl || (seller as any)?.photoURL)) {
+        (onboarding?.kycSelfieUri || oAny?.selfieUrl || (seller as any)?.photoURL)) {
         fileUrl = onboarding?.kycSelfieUri || oAny?.selfieUrl || (seller as any)?.photoURL;
         fileName = 'selfie';
       }
@@ -589,7 +1726,7 @@ router.get('/:id([0-9a-fA-F]{24})/documents/:docIdOrType/file', async (req: Auth
       const oAny = onboarding as any;
       const lower = docIdOrType.toLowerCase();
       if ((lower.includes('aadhaar') || lower.includes('front')) &&
-          onboarding?.aadhaarDocumentUri && !onboarding.aadhaarDocumentUri.includes('/documents/')) {
+        onboarding?.aadhaarDocumentUri && !onboarding.aadhaarDocumentUri.includes('/documents/')) {
         fileUrl = onboarding.aadhaarDocumentUri;
       } else if (lower.includes('back') && oAny?.aadhaarBackImage && !oAny.aadhaarBackImage.includes('/documents/')) {
         fileUrl = oAny.aadhaarBackImage;

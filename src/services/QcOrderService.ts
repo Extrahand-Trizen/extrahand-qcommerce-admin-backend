@@ -1483,7 +1483,7 @@ export class QcOrderService {
         bookingSource: 'quick_commerce',
         bookingOrderId: orderNumber,
         budget: {
-          amount: Math.round(fees.amountPaise / 100),
+          amount: Math.round((fees.deliveryFeePaise || 2900) / 100) + Math.round((partnerTipPaise || 0) / 100),
           currency: 'INR',
           type: 'fixed',
         },
@@ -1631,13 +1631,18 @@ export class QcOrderService {
       order.requesterId = new Types.ObjectId(userId);
     }
 
-    if (order.sellerId && (!order.shopCoordinates || !order.shopAddress)) {
+    if (order.sellerId && (!order.shopCoordinates || !Array.isArray(order.shopCoordinates) || order.shopCoordinates.length < 2 || !order.shopAddress)) {
       try {
-        const sellerOnboard = await SellerOnboarding.findOne({ sellerId: order.sellerId })
+        const sellerOnboard = await SellerOnboarding.findOne({
+          $or: [
+            { sellerId: order.sellerId },
+            { _id: order.sellerId },
+          ],
+        })
           .select('latitude longitude shopName shopType address formattedAddress area locality')
           .lean();
         if (sellerOnboard) {
-          if (sellerOnboard.longitude && sellerOnboard.latitude && !order.shopCoordinates) {
+          if (sellerOnboard.longitude && sellerOnboard.latitude && (!order.shopCoordinates || !Array.isArray(order.shopCoordinates) || order.shopCoordinates.length < 2)) {
             order.shopCoordinates = [sellerOnboard.longitude, sellerOnboard.latitude];
           }
           if (!order.shopAddress) {

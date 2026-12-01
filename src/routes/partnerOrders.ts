@@ -19,9 +19,17 @@ router.post(
   ...requirePartner,
   async (req: PartnerRequest, res: Response, next: NextFunction) => {
     try {
+      const rawProofUrls = req.body?.proofUrls || req.body?.deliveryProofImages || req.body?.proofImages;
+      const proofUrls = Array.isArray(rawProofUrls)
+        ? rawProofUrls.map((u: any) => String(u || '').trim()).filter(Boolean)
+        : typeof rawProofUrls === 'string' && rawProofUrls.trim()
+        ? [rawProofUrls.trim()]
+        : undefined;
+
       const result = await PartnerCompletionService.completeOrder(
         req.partner!,
         req.params.orderId,
+        proofUrls,
       );
       return success(res, result);
     } catch (e) {

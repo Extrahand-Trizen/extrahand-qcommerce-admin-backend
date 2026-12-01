@@ -25,7 +25,7 @@ export class PartnerCompletionService {
    * event pushed. Then the seller's store room gets `ORDER_UPDATED` + `ORDER_COMPLETED`
    * and the shopkeeper is notified.
    */
-  static async completeOrder(partner: PartnerIdentity, orderId: string) {
+  static async completeOrder(partner: PartnerIdentity, orderId: string, proofUrls?: string[]) {
     if (!Types.ObjectId.isValid(orderId)) {
       throw new AppError('Order not found', 404, undefined, 'ORDER_NOT_FOUND');
     }
@@ -65,6 +65,14 @@ export class PartnerCompletionService {
     }
 
     const now = new Date();
+    const proofEntries = proofUrls && proofUrls.length > 0
+      ? proofUrls.map((url) => ({
+          url,
+          uploadedAt: now,
+          uploadedBy: partner.uid,
+        }))
+      : [];
+
     const order = await CustomerOrder.findOneAndUpdate(
       {
         _id: orderId,
@@ -83,6 +91,7 @@ export class PartnerCompletionService {
           partnerUid: partner.uid,
           ...(partner.name ? { partnerName: partner.name } : {}),
           ...(partner.phone ? { partnerPhone: partner.phone } : {}),
+          ...(proofUrls && proofUrls.length > 0 ? { completionProof: proofEntries } : {}),
         },
         $unset: { executionPhase: 1, executionPhaseUpdatedAt: 1 },
         $push: {
@@ -92,7 +101,7 @@ export class PartnerCompletionService {
             // API, same as the QR-scan PICKED_UP event; partner is in `meta`.
             by: 'system',
             at: now,
-            meta: { partnerUid: partner.uid, partnerName: partner.name },
+            meta: { partnerUid: partner.uid, partnerName: partner.name, ...(proofUrls?.length ? { proofUrls } : {}) },
           },
         },
       },

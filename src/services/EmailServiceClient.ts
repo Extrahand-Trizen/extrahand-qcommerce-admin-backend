@@ -1,5 +1,6 @@
 import { env } from '../config/env';
 import logger from '../config/logger';
+import { sendToRecipientsIndividually } from './OrderEmailRecipients';
 
 export interface SellerAssignedEmailPayload {
   adminEmail: string;
@@ -24,6 +25,26 @@ export interface ShopRegistrationEmailPayload {
   location?: string;
   registeredAt: Date;
   sellerId?: string;
+}
+
+export interface OrderNotificationEmailPayload {
+  recipients: string[];
+  orderNumber: string;
+  orderId: string;
+  shopName?: string;
+  amount: number;
+  customerName?: string;
+  customerPhone?: string;
+  deliveryAddress?: string;
+  itemsCount?: number;
+  placedAt: Date;
+}
+
+export interface OrderEmailResult {
+  status: 'sent' | 'partial' | 'failed' | 'skipped';
+  sentRecipients: string[];
+  failedRecipients: string[];
+  error?: string;
 }
 
 /**
@@ -186,6 +207,97 @@ export class EmailServiceClient {
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  static async sendOrderAlertEmail(payload: OrderNotificationEmailPayload): Promise<OrderEmailResult> {
+    const validRecipients = (payload.recipients || [])
+      .map((r) => String(r || '').trim())
+      .filter((r) => r.length > 0 && r.includes('@'));
+
+    if (!validRecipients.length) {
+      logger.warn('[OrderAlertEmail] No valid recipients configured; skipping email dispatch', {
+        orderNumber: payload.orderNumber,
+        orderId: payload.orderId,
+      });
+      return { status: 'failed', sentRecipients: [], failedRecipients: [], error: 'No recipients configured' };
+    }
+
+    const baseUrl = env.EMAIL_SERVICE_URL?.trim().replace(/\/$/, '');
+    if (!baseUrl) {
+      logger.warn('[OrderAlertEmail] EMAIL_SERVICE_URL not configured; skipping email notification', {
+        orderNumber: payload.orderNumber,
+        orderId: payload.orderId,
+      });
+      return { status: 'failed', sentRecipients: [], failedRecipients: validRecipients, error: 'EMAIL_SERVICE_URL not configured' };
+    }
+
+    const emailAuthToken = (env.EMAIL_SERVICE_AUTH_TOKEN || env.SERVICE_AUTH_TOKEN)?.trim();
+    const frontendUrl = (env.FRONTEND_URL || 'http://localhost:3001').trim().replace(/\/$/, '');
+    const dashboardUrl = `${frontendUrl}/orders/${payload.orderId}`;
+
+    // Send to each recipient individually with retry & failure tracking (identical to Operation Portal)
+    const outcomes = await sendToRecipientsIndividually(validRecipients, async (recipient) => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8_000);
+
+      try {
+        const response = await fetch(`${baseUrl}/api/v1/email/send`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(emailAuthToken ? { 'X-Service-Auth': emailAuthToken } : {}),
+            'X-Service-Name': 'qcommerce-admin-backend',
+          },
+          body: JSON.stringify({
+            to: recipient,
+            template: 'admin_alert',
+            data: {
+              title: `Fast Commerce Order Alert #${payload.orderNumber}`,
+              message: `New ExtraMart order #${payload.orderNumber} placed for ₹${payload.amount}. Store: ${payload.shopName || 'Partner Store'}.`,
+              linkUrl: dashboardUrl,
+            },
+            metadata: {
+              orderId: payload.orderId,
+              orderNumber: payload.orderNumber,
+              shopName: payload.shopName,
+            },
+          }),
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          const errText = await response.text().catch(() => '');
+          throw new Error(errText || `Email service HTTP ${response.status}`);
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    });
+
+    const sentRecipients = outcomes.sentRecipients;
+    const failedRecipients = outcomes.failures.map((f) => f.recipient);
+    const firstError = outcomes.failures[0]?.error;
+
+    const status: OrderEmailResult['status'] =
+      failedRecipients.length === 0
+        ? 'sent'
+        : sentRecipients.length > 0
+        ? 'partial'
+        : 'failed';
+
+    logger.info('[OrderAlertEmail] Individual dispatch completed', {
+      orderNumber: payload.orderNumber,
+      status,
+      sentCount: sentRecipients.length,
+      failedCount: failedRecipients.length,
+    });
+
+    return {
+      status,
+      sentRecipients,
+      failedRecipients,
+      error: firstError,
+    };
   }
 }
 

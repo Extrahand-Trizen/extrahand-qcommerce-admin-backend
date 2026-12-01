@@ -55,5 +55,49 @@ export async function connectDatabase(): Promise<void> {
 }
 
 export async function disconnectDatabase(): Promise<void> {
+  if (platformConnection && platformConnection.readyState !== 0) {
+    try {
+      await platformConnection.close();
+    } catch {
+      // ignore
+    }
+    platformConnection = null;
+  }
   await mongoose.disconnect();
+}
+
+let platformConnection: mongoose.Connection | null = null;
+let platformConnectionPromise: Promise<mongoose.Connection | null> | null = null;
+
+export async function getPlatformDatabaseConnection(): Promise<mongoose.Connection | null> {
+  const uri = (env as any).PLATFORM_MONGODB_URI?.trim() ||
+    process.env.PLATFORM_MONGODB_URI?.trim() ||
+    'mongodb+srv://adminUser:admin123@cluster0.f0cebtz.mongodb.net/extrahand?retryWrites=true&w=majority';
+  if (!uri) return null;
+  if (platformConnection && platformConnection.readyState === 1) {
+    return platformConnection;
+  }
+  if (platformConnectionPromise) {
+    return platformConnectionPromise;
+  }
+  platformConnectionPromise = (async () => {
+    try {
+      const conn = await mongoose.createConnection(uri, {
+        serverSelectionTimeoutMS: 5000,
+        maxPoolSize: 10,
+        minPoolSize: 2,
+        family: 4,
+      }).asPromise();
+      platformConnection = conn;
+      logger.info('Platform MongoDB connected', { host: conn.host });
+      return conn;
+    } catch (err: any) {
+      platformConnection = null;
+      logger.warn('Failed to connect to Platform MongoDB for partner profiles', { error: err?.message });
+      return null;
+    } finally {
+      platformConnectionPromise = null;
+    }
+  })();
+  return platformConnectionPromise;
 }

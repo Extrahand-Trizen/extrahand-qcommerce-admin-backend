@@ -689,24 +689,24 @@ export async function notifySellerBankAccountAlert(input: {
   const config =
     input.status === 'VERIFIED'
       ? {
-          eventKey: 'QC_BANK_ACCOUNT_VERIFIED',
-          title: 'Bank Account Verified',
-          body: `Your bank account ending in ${lastFourDigits} has been successfully verified and is ready to receive payouts.`,
-          urgent: false,
-        }
+        eventKey: 'QC_BANK_ACCOUNT_VERIFIED',
+        title: 'Bank Account Verified',
+        body: `Your bank account ending in ${lastFourDigits} has been successfully verified and is ready to receive payouts.`,
+        urgent: false,
+      }
       : input.status === 'REJECTED'
         ? {
-            eventKey: 'QC_BANK_ACCOUNT_REJECTED',
-            title: 'Bank Verification Unsuccessful',
-            body: 'We couldn\'t verify your bank account. Please check your account details and try again.',
-            urgent: true,
-          }
+          eventKey: 'QC_BANK_ACCOUNT_REJECTED',
+          title: 'Bank Verification Unsuccessful',
+          body: 'We couldn\'t verify your bank account. Please check your account details and try again.',
+          urgent: true,
+        }
         : {
-            eventKey: 'QC_BANK_ACCOUNT_UPDATED',
-            title: 'Bank Details Submitted',
-            body: 'Your updated bank details have been submitted successfully and are awaiting verification.',
-            urgent: false,
-          };
+          eventKey: 'QC_BANK_ACCOUNT_UPDATED',
+          title: 'Bank Details Submitted',
+          body: 'Your updated bank details have been submitted successfully and are awaiting verification.',
+          urgent: false,
+        };
 
   await dispatchSellerAlert({
     sellerId: input.sellerId,

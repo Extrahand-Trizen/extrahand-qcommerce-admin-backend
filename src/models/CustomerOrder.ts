@@ -86,6 +86,37 @@ export interface IQcFulfillmentEvent {
   meta?: Record<string, unknown>;
 }
 
+export interface IQcAssignmentAttempt {
+  attempt: number;
+  partnerId?: Types.ObjectId | string | null;
+  partnerUid?: string | null;
+  partnerName?: string | null;
+  partnerPhone?: string | null;
+  assignedAt?: Date;
+  status: 'assigned' | 'accepted' | 'rejected' | 'cancelled' | 'unassigned' | 'timed_out';
+  cancelledAt?: Date;
+  cancellationReason?: string | null;
+  rejectedAt?: Date;
+  rejectionReason?: string | null;
+}
+
+export interface IQcNotifiedCandidate {
+  partnerId?: Types.ObjectId | string | null;
+  partnerUid?: string | null;
+  name: string;
+  phone?: string | null;
+  vehicleType?: string | null;
+  distKm?: number | null;
+  distanceKm?: number | null;
+  rating?: number | null;
+  pushStatus: 'sent' | 'failed' | 'pending';
+  pushSentAt?: Date | null;
+  responseStatus?: 'pending' | 'accepted' | 'rejected' | 'timed_out' | 'declined';
+  rejectionReason?: string | null;
+  notifiedAt?: Date;
+  respondedAt?: Date;
+}
+
 export interface IQcOrderItem {
   itemId?: string;
   productSlug: string;
@@ -147,6 +178,7 @@ export interface IQcAssignedHelper {
   name?: string;
   phone?: string;
   role?: string;
+  vehicleType?: string;
   assignedAt?: Date;
 }
 
@@ -272,6 +304,10 @@ export interface ICustomerOrder extends Document {
   assigneeName?: string | null;
   assignedAt?: Date;
   assignmentStatus?: 'pending' | 'assigned' | 'failed';
+  assignmentAttempts?: IQcAssignmentAttempt[];
+  dispatchNotifiedAt?: Date;
+  notifiedPartnerCount?: number;
+  notifiedCandidates?: IQcNotifiedCandidate[];
 
   partnerId?: Types.ObjectId | string | null;
   partnerUid?: string | null;
@@ -474,6 +510,28 @@ const CustomerOrderSchema = new Schema<ICustomerOrder>(
       ],
       default: [],
     },
+
+    dispatchNotifiedAt: { type: Date },
+    notifiedPartnerCount: { type: Number, default: 0 },
+    notifiedCandidates: {
+      type: [
+        {
+          partnerId: { type: Schema.Types.Mixed, default: null },
+          partnerUid: { type: String, default: null },
+          name: { type: String, required: true },
+          phone: { type: String, default: null },
+          vehicleType: { type: String, default: null },
+          distKm: { type: Number, default: null },
+          rating: { type: Number, default: 5.0 },
+          pushStatus: { type: String, enum: ['sent', 'failed', 'pending'], default: 'sent' },
+          responseStatus: { type: String, enum: ['pending', 'accepted', 'rejected', 'timed_out'], default: 'pending' },
+          rejectionReason: { type: String, default: null },
+          notifiedAt: { type: Date, default: Date.now },
+          respondedAt: { type: Date },
+        },
+      ],
+      default: [],
+    },
     itemTotalPaise: { type: Number, required: true, min: 0 },
     deliveryFeePaise: { type: Number, required: true, min: 0 },
     handlingFeePaise: { type: Number, required: true, min: 0 },
@@ -485,13 +543,14 @@ const CustomerOrderSchema = new Schema<ICustomerOrder>(
     shopSubcategory: { type: String },
     shopAddress: { type: String },
     shopArea: { type: String },
-    shopCoordinates: { type: [Number] },
+    shopCoordinates: { type: [Number], default: undefined },
     assignedTo: {
       userId: String,
       profileId: String,
       name: String,
       phone: String,
       role: String,
+      vehicleType: String,
       assignedAt: Date,
     },
     opsAdmin: {
@@ -558,8 +617,30 @@ const CustomerOrderSchema = new Schema<ICustomerOrder>(
       enum: ['pending', 'assigned', 'failed'],
       default: 'pending',
     },
+    assignmentAttempts: {
+      type: [
+        {
+          attempt: { type: Number, required: true },
+          partnerId: { type: Schema.Types.Mixed, default: null },
+          partnerUid: { type: String, default: null },
+          partnerName: { type: String, default: null },
+          partnerPhone: { type: String, default: null },
+          assignedAt: { type: Date, default: Date.now },
+          status: {
+            type: String,
+            enum: ['assigned', 'accepted', 'rejected', 'cancelled', 'unassigned', 'timed_out'],
+            default: 'assigned',
+          },
+          cancelledAt: { type: Date, default: null },
+          cancellationReason: { type: String, default: null },
+          rejectedAt: { type: Date, default: null },
+          rejectionReason: { type: String, default: null },
+        },
+      ],
+      default: [],
+    },
 
-    partnerId: { type: Schema.Types.ObjectId, ref: 'Profile', default: null },
+    partnerId: { type: Schema.Types.Mixed, default: null },
     partnerUid: { type: String, default: null },
     partnerAcceptedAt: { type: Date },
     partnerName: { type: String, default: null },
