@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import mongoose from 'mongoose';
 import CustomerOrder from '../models/CustomerOrder';
 import { calculateSellerOrderEarnings } from '../config/sellerSettlement';
 import { OrderPickupService } from '../services/OrderPickupService';
@@ -198,7 +199,7 @@ export class InternalAdminOrderController {
   }
 
   static async assignHelper(req: Request, res: Response): Promise<void> {
-    const { helperUid, helperProfileId, helperName, helperPhone, role = 'helper' } = req.body;
+    const { helperUid, helperProfileId, helperName, helperPhone } = req.body;
     if (!helperUid && !helperProfileId && !helperName) {
       res.status(400).json({ success: false, error: 'Helper details are required' });
       return;
@@ -209,18 +210,46 @@ export class InternalAdminOrderController {
       return;
     }
     const now = new Date();
+    const partnerUid = helperUid || helperProfileId || order.assignedTo?.userId;
+    const partnerProfileId = helperProfileId || order.assignedTo?.profileId;
+    const partnerObjectId =
+      typeof partnerProfileId === 'string' && mongoose.Types.ObjectId.isValid(partnerProfileId)
+        ? new mongoose.Types.ObjectId(partnerProfileId)
+        : undefined;
+
     order.assignedTo = {
       userId: helperUid || order.assignedTo?.userId,
       profileId: helperProfileId || order.assignedTo?.profileId,
       name: helperName || order.assignedTo?.name,
       phone: helperPhone || order.assignedTo?.phone,
-      role,
+      role: 'partner',
       assignedAt: now,
     };
     order.assignedHelperName = helperName || order.assignedHelperName || null;
+    order.assigneeName = helperName || order.assigneeName || null;
+    order.assignedToName = helperName || order.assignedToName || null;
+    order.partnerName = helperName || order.partnerName || null;
+    order.partnerPhone = helperPhone || order.partnerPhone || null;
+    order.partnerUid = partnerUid || null;
+    order.assigneeUid = partnerUid || null;
+    order.partnerId = partnerObjectId || null;
+    order.assigneeId = partnerObjectId || null;
+    order.partnerAcceptedAt = now;
+    order.confirmed = true;
+    order.confirmedAt = now;
     order.assignedAt = now;
     order.assignmentStatus = 'assigned';
-    if (!['DELIVERED', 'CANCELLED'].includes(String(order.status))) order.status = 'CONFIRMED';
+    if (!['DELIVERED', 'CANCELLED'].includes(String(order.status))) order.status = 'assigned';
+    if (!Array.isArray(order.assignmentAttempts)) order.assignmentAttempts = [];
+    order.assignmentAttempts.push({
+      attempt: order.assignmentAttempts.length + 1,
+      partnerId: partnerObjectId || null,
+      partnerUid: partnerUid || null,
+      partnerName: helperName || null,
+      partnerPhone: helperPhone || null,
+      assignedAt: now,
+      status: 'assigned',
+    });
     await order.save();
     emitOrderUpdated(order);
     res.json({ success: true, data: toDashboardOrder(order.toObject()), message: 'Helper assigned successfully' });
