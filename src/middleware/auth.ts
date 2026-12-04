@@ -9,6 +9,7 @@ import { resolveSellerByUidOrPhone } from '../services/SellerIdentityService';
 import { SellerService } from '../services/SellerService';
 import SellerStaff from '../models/SellerStaff';
 import SellerRole from '../models/SellerRole';
+import AdminUser from '../models/AdminUser';
 
 export interface AuthRequest extends Request {
   user?: TokenPayload;
@@ -21,7 +22,7 @@ function bearer(req: Request): string | null {
   return null;
 }
 
-export function authenticate(req: AuthRequest, res: Response, next: NextFunction): void {
+export async function authenticate(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   const header = req.headers.authorization;
   const token = header?.startsWith('Bearer ') ? header.slice(7) : null;
 
@@ -32,6 +33,14 @@ export function authenticate(req: AuthRequest, res: Response, next: NextFunction
 
   try {
     req.user = verifyToken(token);
+    if (req.user.tokenType === 'qc_admin') {
+      const admin = await AdminUser.findById(req.user.sub);
+      if (!admin || !admin.isActive || admin.status !== 'active') {
+        error(res, 'User not found or inactive', 401);
+        return;
+      }
+      req.user.role = admin.role;
+    }
     next();
   } catch {
     error(res, 'Invalid or expired token', 401);

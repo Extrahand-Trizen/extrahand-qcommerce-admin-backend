@@ -114,6 +114,10 @@ app.get('/api/v1/health', (_req, res) => {
 app.use('/api/v1/internal/admin/qcommerce/orders', serviceAuthMiddleware);
 app.get('/api/v1/internal/admin/qcommerce/orders', InternalAdminOrderController.listOrders);
 app.get('/api/v1/internal/admin/qcommerce/orders/:id', InternalAdminOrderController.getOrder);
+app.get(
+  '/api/v1/internal/admin/qcommerce/orders/:id/eligibility',
+  InternalAdminOrderController.getPartnerEligibility,
+);
 app.post('/api/v1/internal/admin/qcommerce/orders/:id/assign', InternalAdminOrderController.assignHelper);
 app.patch('/api/v1/internal/admin/qcommerce/orders/:id/status', InternalAdminOrderController.updateOrderStatus);
 

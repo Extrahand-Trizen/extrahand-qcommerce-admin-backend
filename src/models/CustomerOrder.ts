@@ -111,6 +111,7 @@ export interface IQcNotifiedCandidate {
   rating?: number | null;
   pushStatus: 'sent' | 'failed' | 'pending';
   pushSentAt?: Date | null;
+  pushDeliveryConfirmedAt?: Date | null;
   responseStatus?: 'pending' | 'accepted' | 'rejected' | 'timed_out' | 'declined';
   rejectionReason?: string | null;
   notifiedAt?: Date;
@@ -524,6 +525,8 @@ const CustomerOrderSchema = new Schema<ICustomerOrder>(
           distKm: { type: Number, default: null },
           rating: { type: Number, default: 5.0 },
           pushStatus: { type: String, enum: ['sent', 'failed', 'pending'], default: 'sent' },
+          pushSentAt: { type: Date, default: null },
+          pushDeliveryConfirmedAt: { type: Date, default: null },
           responseStatus: { type: String, enum: ['pending', 'accepted', 'rejected', 'timed_out'], default: 'pending' },
           rejectionReason: { type: String, default: null },
           notifiedAt: { type: Date, default: Date.now },

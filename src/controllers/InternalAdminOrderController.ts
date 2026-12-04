@@ -3,7 +3,16 @@ import mongoose from 'mongoose';
 import CustomerOrder from '../models/CustomerOrder';
 import { calculateSellerOrderEarnings } from '../config/sellerSettlement';
 import { OrderPickupService } from '../services/OrderPickupService';
+import { getPlatformDatabaseConnection } from '../config/database';
 import { emitOrderUpdated } from '../socket/orderSocket';
+import {
+  assignQcPartnerDirect,
+  getQcPartnerEligibility,
+  getQcPartnerEligibilityBatch,
+  reassignQcPartnerDirect,
+  unassignQcPartner,
+} from '../services/TaskServiceClient';
+import logger from '../config/logger';
 
 function orderQuery(id: string) {
   return {
@@ -60,6 +69,15 @@ function toDashboardOrder(order: any) {
         ? order.budget.amount
         : 29));
   const partnerPayout = basePartnerPayout + partnerTip;
+  const assignedPartnerName =
+    order.assignedTo?.name ||
+    order.assignedHelperName ||
+    order.assigneeName ||
+    order.partnerName;
+  const assignedPartnerId =
+    order.assignedTo?.profileId ||
+    order.partnerId ||
+    order.assigneeId;
 
   return {
     ...order,
@@ -99,6 +117,14 @@ function toDashboardOrder(order: any) {
     shopName: order.shopName || 'Shop',
     opsAdminName: order.opsAdmin?.name || 'Durgamshiva',
     assignedHelperName: order.assignedTo?.name || order.assignedHelperName || null,
+    assignedPartner: assignedPartnerName
+      ? {
+          id: String(assignedPartnerId || order.assignedTo?.userId || ''),
+          name: String(assignedPartnerName),
+          phone: String(order.assignedTo?.phone || order.partnerPhone || ''),
+          vehicleType: order.assignedTo?.vehicleType,
+        }
+      : undefined,
     assignmentAttempts: Array.isArray(order.assignmentAttempts) ? order.assignmentAttempts : [],
     sellerSettlement: {
       status: (['CANCELLED', 'FAILED'].includes(String(order.status || '').toUpperCase()) || ['REJECTED', 'CANCELLED'].includes(String(order.fulfillmentStatus || '').toUpperCase()))
@@ -114,7 +140,73 @@ function toDashboardOrder(order: any) {
   };
 }
 
+function emitDashboardOrderUpdated(order: any): void {
+  const updatedAt =
+    order.updatedAt instanceof Date
+      ? order.updatedAt
+      : new Date(order.updatedAt || Date.now());
+  emitOrderUpdated({ ...order, updatedAt });
+}
+
 export class InternalAdminOrderController {
+  static async getPartnerEligibility(req: Request, res: Response): Promise<void> {
+    const partnerUid = String(req.query.partnerUid || '').trim();
+    const partnerProfileId = String(req.query.partnerProfileId || '').trim();
+    if (!partnerUid || !partnerProfileId) {
+      res.status(400).json({
+        success: false,
+        error: 'partnerUid and partnerProfileId are required',
+      });
+      return;
+    }
+    try {
+      const result = await getQcPartnerEligibility({
+        orderId: req.params.id,
+        partnerUid,
+        partnerProfileId,
+        allowAssignedOrder: String(req.query.allowAssignedOrder || '').toLowerCase() === 'true',
+      });
+      res.json({ success: true, data: result });
+    } catch (error: any) {
+      res.status(502).json({
+        success: false,
+        error: error?.message || 'Partner eligibility check failed',
+      });
+    }
+  }
+
+  static async getPartnerEligibilityBatch(req: Request, res: Response): Promise<void> {
+    const rawPartners = req.body?.partners;
+    if (
+      !Array.isArray(rawPartners) ||
+      rawPartners.length > 100 ||
+      rawPartners.some((partner) => !partner || typeof partner !== 'object')
+    ) {
+      res.status(400).json({
+        success: false,
+        error: 'partners must be an array containing at most 100 partner identities',
+      });
+      return;
+    }
+
+    try {
+      const result = await getQcPartnerEligibilityBatch({
+        orderId: req.params.id,
+        partners: rawPartners.map((partner) => ({
+          partnerUid: String(partner.partnerUid || ''),
+          partnerProfileId: String(partner.partnerProfileId || ''),
+        })),
+        allowAssignedOrder: req.body?.allowAssignedOrder === true,
+      });
+      res.json({ success: true, data: result });
+    } catch (error: any) {
+      res.status(502).json({
+        success: false,
+        error: error?.message || 'Partner eligibility batch check failed',
+      });
+    }
+  }
+
   static async listOrders(req: Request, res: Response): Promise<void> {
     const search = String(req.query.search || '').trim();
     const status = String(req.query.status || 'all').trim();
@@ -204,55 +296,179 @@ export class InternalAdminOrderController {
       res.status(400).json({ success: false, error: 'Helper details are required' });
       return;
     }
-    const order = await CustomerOrder.findOne(orderQuery(req.params.id));
-    if (!order) {
-      res.status(404).json({ success: false, error: 'Order not found' });
+    if (!helperUid && !helperProfileId) {
+      res.status(400).json({ success: false, error: 'Partner UID and profile ID are required' });
       return;
     }
-    const now = new Date();
-    const partnerUid = helperUid || helperProfileId || order.assignedTo?.userId;
-    const partnerProfileId = helperProfileId || order.assignedTo?.profileId;
-    const partnerObjectId =
-      typeof partnerProfileId === 'string' && mongoose.Types.ObjectId.isValid(partnerProfileId)
-        ? new mongoose.Types.ObjectId(partnerProfileId)
-        : undefined;
+    try {
+      const result = await assignQcPartnerDirect({
+        orderId: req.params.id,
+        partnerUid: helperUid,
+        partnerProfileId: helperProfileId,
+        partnerName: helperName,
+        partnerPhone: helperPhone,
+      });
+      const canonicalOrder = result.order || result.task;
+      if (!canonicalOrder) {
+        throw new Error('Task Service did not return the updated Quick Commerce order');
+      }
+      const dashboardOrder = toDashboardOrder(canonicalOrder);
+      emitDashboardOrderUpdated(dashboardOrder);
+      res.json({
+        success: true,
+        data: dashboardOrder,
+        message: 'Partner assigned successfully',
+      });
+    } catch (error: any) {
+      logger.error('Failed to synchronize Q-commerce partner assignment with Task Service', {
+        orderId: req.params.id,
+        partnerUid: helperUid,
+        error: error?.message,
+      });
+      res.status(502).json({
+        success: false,
+        error: error?.message || 'Task Service partner assignment failed',
+      });
+      return;
+    }
+  }
 
-    order.assignedTo = {
-      userId: helperUid || order.assignedTo?.userId,
-      profileId: helperProfileId || order.assignedTo?.profileId,
-      name: helperName || order.assignedTo?.name,
-      phone: helperPhone || order.assignedTo?.phone,
-      role: 'partner',
-      assignedAt: now,
-    };
-    order.assignedHelperName = helperName || order.assignedHelperName || null;
-    order.assigneeName = helperName || order.assigneeName || null;
-    order.assignedToName = helperName || order.assignedToName || null;
-    order.partnerName = helperName || order.partnerName || null;
-    order.partnerPhone = helperPhone || order.partnerPhone || null;
-    order.partnerUid = partnerUid || null;
-    order.assigneeUid = partnerUid || null;
-    order.partnerId = partnerObjectId || null;
-    order.assigneeId = partnerObjectId || null;
-    order.partnerAcceptedAt = now;
-    order.confirmed = true;
-    order.confirmedAt = now;
-    order.assignedAt = now;
-    order.assignmentStatus = 'assigned';
-    if (!['DELIVERED', 'CANCELLED'].includes(String(order.status))) order.status = 'assigned';
-    if (!Array.isArray(order.assignmentAttempts)) order.assignmentAttempts = [];
-    order.assignmentAttempts.push({
-      attempt: order.assignmentAttempts.length + 1,
-      partnerId: partnerObjectId || null,
-      partnerUid: partnerUid || null,
-      partnerName: helperName || null,
-      partnerPhone: helperPhone || null,
-      assignedAt: now,
-      status: 'assigned',
-    });
-    await order.save();
-    emitOrderUpdated(order);
-    res.json({ success: true, data: toDashboardOrder(order.toObject()), message: 'Helper assigned successfully' });
+  static async assignLegacyPartner(req: Request, res: Response): Promise<void> {
+    const partnerId = String(req.body?.partnerProfileId || req.body?.partnerId || '').trim();
+    const partnerUid = String(req.body?.partnerUid || '').trim();
+    const partnerPhone = String(req.body?.partnerPhone || '').trim();
+    const partnerName = String(req.body?.partnerName || '').trim();
+    if (!partnerId && !partnerUid && !partnerPhone) {
+      res.status(400).json({ success: false, error: 'Partner identity is required' });
+      return;
+    }
+
+    try {
+      const platformConnection = await getPlatformDatabaseConnection();
+      const profiles = platformConnection?.db?.collection('profiles');
+      if (!profiles) {
+        throw new Error('Platform profile database connection is unavailable');
+      }
+
+      let profile: any = null;
+      if (mongoose.Types.ObjectId.isValid(partnerId)) {
+        const profileId = new mongoose.Types.ObjectId(partnerId);
+        profile = await profiles.findOne(
+          partnerUid
+            ? { _id: profileId, uid: partnerUid }
+            : { _id: profileId },
+        );
+        if (!profile && !partnerUid) {
+          profile = await profiles.findOne({ uid: partnerId });
+        }
+      } else if (partnerUid || partnerId) {
+        const uid = partnerUid || partnerId;
+        profile = await profiles.findOne({ uid });
+      }
+      if (!profile && partnerPhone) {
+        profile = await profiles.findOne({ phone: partnerPhone });
+      }
+      if (!profile?.uid) {
+        res.status(404).json({ success: false, error: 'Partner profile or UID could not be resolved' });
+        return;
+      }
+
+      const result = await assignQcPartnerDirect({
+        orderId: req.params.id,
+        partnerUid: String(profile.uid),
+        partnerProfileId: String(profile._id),
+        partnerName: partnerName || profile.name,
+        partnerPhone: partnerPhone || profile.phone,
+      });
+      const canonicalOrder = result.order || result.task;
+      if (!canonicalOrder) {
+        throw new Error('Task Service did not return the updated Quick Commerce order');
+      }
+      const dashboardOrder = toDashboardOrder(canonicalOrder);
+      emitDashboardOrderUpdated(dashboardOrder);
+      res.json({
+        success: true,
+        data: dashboardOrder,
+        message: 'Partner assigned successfully',
+      });
+    } catch (error: any) {
+      logger.error('Failed to assign legacy Q-commerce partner through Task Service', {
+        orderId: req.params.id,
+        partnerId,
+        error: error?.message,
+      });
+      res.status(502).json({
+        success: false,
+        error: error?.message || 'Task Service partner assignment failed',
+      });
+    }
+  }
+
+  static async reassignHelper(req: Request, res: Response): Promise<void> {
+    const { helperUid, helperProfileId, helperName, helperPhone } = req.body;
+    if (!helperUid || !helperProfileId) {
+      res.status(400).json({ success: false, error: 'Partner UID and profile ID are required' });
+      return;
+    }
+    try {
+      const result = await reassignQcPartnerDirect({
+        orderId: req.params.id,
+        partnerUid: helperUid,
+        partnerProfileId: helperProfileId,
+        partnerName: helperName,
+        partnerPhone: helperPhone,
+      });
+      const canonicalOrder = result.order || result.task;
+      if (!canonicalOrder) {
+        throw new Error('Task Service did not return the reassigned Quick Commerce order');
+      }
+      const dashboardOrder = toDashboardOrder(canonicalOrder);
+      emitDashboardOrderUpdated(dashboardOrder);
+      res.json({
+        success: true,
+        data: dashboardOrder,
+        message: 'Partner reassigned successfully',
+      });
+    } catch (error: any) {
+      logger.error('Failed to reassign Q-commerce partner through Task Service', {
+        orderId: req.params.id,
+        partnerUid: helperUid,
+        error: error?.message,
+      });
+      res.status(502).json({
+        success: false,
+        error: error?.message || 'Task Service partner reassignment failed',
+      });
+    }
+  }
+
+  static async unassignPartner(req: Request, res: Response): Promise<void> {
+    try {
+      const result = await unassignQcPartner({
+        orderId: req.params.id,
+        reason: String(req.body?.reason || 'Unassigned by admin'),
+      });
+      const canonicalOrder = result.order || result.task;
+      if (!canonicalOrder) {
+        throw new Error('Task Service did not return the unassigned Quick Commerce order');
+      }
+      const dashboardOrder = toDashboardOrder(canonicalOrder);
+      emitDashboardOrderUpdated(dashboardOrder);
+      res.json({
+        success: true,
+        data: dashboardOrder,
+        message: 'Partner unassigned successfully',
+      });
+    } catch (error: any) {
+      logger.error('Failed to unassign Q-commerce partner through Task Service', {
+        orderId: req.params.id,
+        error: error?.message,
+      });
+      res.status(502).json({
+        success: false,
+        error: error?.message || 'Task Service partner unassignment failed',
+      });
+    }
   }
 
   static async updateOrderStatus(req: Request, res: Response): Promise<void> {

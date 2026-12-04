@@ -26,8 +26,7 @@ interface QcAutoAssignResult {
  * Best-effort: task-service outage must not break payment flow.
  */
 export async function triggerQcAutoAssign(payload: QcAutoAssignPayload): Promise<QcAutoAssignResult | null> {
-  // Use MAIN_ADMIN_SERVICE_URL as the task-service base URL (both run on the same platform)
-  const baseUrl = (env as any).MAIN_ADMIN_SERVICE_URL?.trim() || (env as any).TASK_SERVICE_URL?.trim();
+  const baseUrl = env.TASK_SERVICE_URL?.trim();
   const serviceAuth = env.SERVICE_AUTH_TOKEN?.trim();
 
   if (!baseUrl || !serviceAuth) {
@@ -98,12 +97,290 @@ export interface QcNotifyAvailableResult {
   reason?: string;
 }
 
+export interface QcNotifyPartnerResult {
+  success: boolean;
+  notifiedCount: number;
+  candidateUids: string[];
+  pushStatus?: 'sent' | 'failed';
+  partnerName?: string;
+  partnerPhone?: string;
+  distanceKm?: number | null;
+  reason?: string;
+  reasons?: string[];
+}
+
+export interface QcPartnerAssignmentResult {
+  success?: boolean;
+  order?: Record<string, unknown>;
+  task?: Record<string, unknown>;
+  partnerUid?: string;
+  error?: string;
+}
+
+type QcPartnerMutationPayload = {
+  orderId: string;
+  partnerUid: string;
+  partnerProfileId: string;
+  partnerName?: string;
+  partnerPhone?: string;
+};
+
+async function postQcPartnerMutation(
+  route: string,
+  payload: QcPartnerMutationPayload,
+  failureMessage: string,
+): Promise<QcPartnerAssignmentResult> {
+  const baseUrl = env.TASK_SERVICE_URL?.trim();
+  const serviceAuth = env.SERVICE_AUTH_TOKEN?.trim();
+  if (!baseUrl || !serviceAuth) {
+    throw new Error('Task Service URL or SERVICE_AUTH_TOKEN is not configured');
+  }
+
+  const url = `${baseUrl.replace(/\/$/, '')}/api/v1/admin/assignments/${route}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
+
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Service-Auth': serviceAuth,
+        'X-Service-Name': 'qcommerce-admin',
+        'X-User-Id': 'qcommerce-admin-service',
+      },
+      body: JSON.stringify({
+        taskId: payload.orderId,
+        partnerUid: payload.partnerUid,
+        partnerProfileId: payload.partnerProfileId,
+        partnerName: payload.partnerName,
+        partnerPhone: payload.partnerPhone,
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    const json: any = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(json?.error || failureMessage);
+    }
+    return json?.data ?? json ?? { success: true };
+  } catch (err: any) {
+    clearTimeout(timeout);
+    if (err?.name === 'AbortError') {
+      throw new Error(`Task Service timed out: ${failureMessage.toLowerCase()}`);
+    }
+    throw err;
+  }
+}
+
+export async function assignQcPartnerDirect(
+  payload: QcPartnerMutationPayload,
+): Promise<QcPartnerAssignmentResult> {
+  return postQcPartnerMutation(
+    'assign-qc-partner-direct',
+    payload,
+    'Task Service partner assignment failed',
+  );
+}
+
+export async function reassignQcPartnerDirect(
+  payload: QcPartnerMutationPayload,
+): Promise<QcPartnerAssignmentResult> {
+  return postQcPartnerMutation(
+    'reassign-qc-partner-direct',
+    payload,
+    'Task Service partner reassignment failed',
+  );
+}
+
+export async function unassignQcPartner(payload: {
+  orderId: string;
+  reason: string;
+}): Promise<QcPartnerAssignmentResult> {
+  const baseUrl = env.TASK_SERVICE_URL?.trim();
+  const serviceAuth = env.SERVICE_AUTH_TOKEN?.trim();
+  if (!baseUrl || !serviceAuth) {
+    throw new Error('Task Service URL or SERVICE_AUTH_TOKEN is not configured');
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const res = await fetch(
+      `${baseUrl.replace(/\/$/, '')}/api/v1/admin/assignments/unassign-qc-partner`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Service-Auth': serviceAuth,
+          'X-Service-Name': 'qcommerce-admin',
+          'X-User-Id': 'qcommerce-admin-service',
+        },
+        body: JSON.stringify({ taskId: payload.orderId, reason: payload.reason }),
+        signal: controller.signal,
+      },
+    );
+    const json: any = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(json?.error || 'Task Service partner unassignment failed');
+    }
+    return json?.data ?? json ?? { success: true };
+  } catch (error: any) {
+    if (error?.name === 'AbortError') {
+      throw new Error('Task Service timed out while unassigning the partner');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function getQcPartnerEligibility(payload: {
+  orderId: string;
+  partnerUid: string;
+  partnerProfileId: string;
+  allowAssignedOrder?: boolean;
+}) {
+  const baseUrl = env.TASK_SERVICE_URL?.trim();
+  const serviceAuth = env.SERVICE_AUTH_TOKEN?.trim();
+  if (!baseUrl || !serviceAuth) {
+    throw new Error('Task Service URL or SERVICE_AUTH_TOKEN is not configured');
+  }
+
+  const url =
+    `${baseUrl.replace(/\/$/, '')}/api/v1/admin/assignments/` +
+    `qc-orders/${encodeURIComponent(payload.orderId)}/partner-eligibility/${encodeURIComponent(payload.partnerProfileId)}` +
+    `?partnerUid=${encodeURIComponent(payload.partnerUid)}` +
+    (payload.allowAssignedOrder ? '&allowAssignedOrder=true' : '');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'X-Service-Auth': serviceAuth,
+        'X-Service-Name': 'qcommerce-admin',
+        'X-User-Id': 'qcommerce-admin-service',
+      },
+      signal: controller.signal,
+    });
+    const json: any = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(json?.error || 'Partner eligibility check failed');
+    }
+    return json?.data ?? json;
+  } catch (error: any) {
+    if (error?.name === 'AbortError') {
+      throw new Error('Task Service timed out while checking partner eligibility');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export type QcPartnerEligibilityBatchItem = {
+  partnerUid: string;
+  partnerProfileId: string;
+  eligible: boolean;
+  reasons: string[];
+  checks: Record<string, boolean | number | null>;
+};
+
+export async function getQcPartnerEligibilityBatch(payload: {
+  orderId: string;
+  partners: Array<{ partnerUid: string; partnerProfileId: string }>;
+  allowAssignedOrder?: boolean;
+}): Promise<QcPartnerEligibilityBatchItem[]> {
+  const baseUrl = env.TASK_SERVICE_URL?.trim();
+  const serviceAuth = env.SERVICE_AUTH_TOKEN?.trim();
+  if (!baseUrl || !serviceAuth) {
+    throw new Error('Task Service URL or SERVICE_AUTH_TOKEN is not configured');
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const res = await fetch(
+      `${baseUrl.replace(/\/$/, '')}/api/v1/admin/assignments/` +
+        `qc-orders/${encodeURIComponent(payload.orderId)}/partner-eligibility`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Service-Auth': serviceAuth,
+          'X-Service-Name': 'qcommerce-admin',
+          'X-User-Id': 'qcommerce-admin-service',
+        },
+        body: JSON.stringify({
+          partners: payload.partners,
+          allowAssignedOrder: payload.allowAssignedOrder === true,
+        }),
+        signal: controller.signal,
+      },
+    );
+    const json: any = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(json?.error || 'Partner eligibility batch check failed');
+    }
+    return json?.data ?? json;
+  } catch (error: any) {
+    if (error?.name === 'AbortError') {
+      throw new Error('Task Service timed out while checking partner eligibility');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function getQcOrderById(orderId: string): Promise<Record<string, unknown>> {
+  const baseUrl = env.TASK_SERVICE_URL?.trim();
+  const serviceAuth = env.SERVICE_AUTH_TOKEN?.trim();
+  if (!baseUrl || !serviceAuth) {
+    throw new Error('Task Service URL or SERVICE_AUTH_TOKEN is not configured');
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const res = await fetch(
+      `${baseUrl.replace(/\/$/, '')}/api/v1/admin/assignments/qc-orders/${encodeURIComponent(orderId)}`,
+      {
+        headers: {
+          'X-Service-Auth': serviceAuth,
+          'X-Service-Name': 'qcommerce-admin',
+          'X-User-Id': 'qcommerce-admin-service',
+        },
+        signal: controller.signal,
+      },
+    );
+    const json: any = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(json?.error || 'Task Service Quick Commerce order lookup failed');
+    }
+
+    const order = json?.data ?? json;
+    if (!order || typeof order !== 'object') {
+      throw new Error('Task Service did not return the Quick Commerce order');
+    }
+    return order as Record<string, unknown>;
+  } catch (error: any) {
+    if (error?.name === 'AbortError') {
+      throw new Error('Task Service timed out while loading the Quick Commerce order');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 /**
  * Notify nearby partners (<= 3 km) via task-service that a new Quick Commerce order is available to apply.
  * Best-effort: task-service outage must not break payment confirmation.
  */
 export async function notifyAvailableQcOrder(payload: QcNotifyAvailablePayload): Promise<QcNotifyAvailableResult | null> {
-  const baseUrl = (env as any).MAIN_ADMIN_SERVICE_URL?.trim() || (env as any).TASK_SERVICE_URL?.trim();
+  const baseUrl = env.TASK_SERVICE_URL?.trim();
   const serviceAuth = env.SERVICE_AUTH_TOKEN?.trim();
 
   if (!baseUrl || !serviceAuth) {
@@ -154,6 +431,49 @@ export async function notifyAvailableQcOrder(payload: QcNotifyAvailablePayload):
       });
     }
     return null;
+  }
+}
+
+export async function notifyQcPartner(payload: QcNotifyAvailablePayload & {
+  partnerUid: string;
+  partnerProfileId: string;
+}): Promise<QcNotifyPartnerResult> {
+  const baseUrl = env.TASK_SERVICE_URL?.trim();
+  const serviceAuth = env.SERVICE_AUTH_TOKEN?.trim();
+  if (!baseUrl || !serviceAuth) {
+    throw new Error('Task Service URL or SERVICE_AUTH_TOKEN is not configured');
+  }
+
+  const url = `${baseUrl.replace(/\/$/, '')}/api/v1/qc/internal/notify-partner`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Service-Auth': serviceAuth,
+        'X-Service-Name': 'qcommerce-admin',
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    const json: any = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(json?.error || 'Task Service targeted partner notification failed');
+    }
+    if (!json?.data) {
+      throw new Error('Task Service returned no targeted notification result');
+    }
+    return json.data;
+  } catch (error: any) {
+    if (error?.name === 'AbortError') {
+      throw new Error('Task Service timed out while notifying the partner');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 

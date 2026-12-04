@@ -15,10 +15,24 @@ export interface IAdminUser extends Document {
   lastSellerAssignedSeq: number;
   lastSellerAssignedAt?: Date;
   lastLoginAt?: Date;
+  refreshTokens: Array<{
+    tokenHash: string;
+    expiresAt: Date;
+    createdAt: Date;
+  }>;
   createdAt: Date;
   updatedAt: Date;
   comparePassword(password: string): Promise<boolean>;
 }
+
+const RefreshTokenSchema = new Schema(
+  {
+    tokenHash: { type: String, required: true },
+    expiresAt: { type: Date, required: true },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
 
 const AdminUserSchema = new Schema<IAdminUser>(
   {
@@ -32,6 +46,7 @@ const AdminUserSchema = new Schema<IAdminUser>(
     lastSellerAssignedSeq: { type: Number, default: 0 },
     lastSellerAssignedAt: { type: Date },
     lastLoginAt: { type: Date },
+    refreshTokens: { type: [RefreshTokenSchema], default: [], select: false },
   },
   { timestamps: true }
 );

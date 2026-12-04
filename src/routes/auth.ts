@@ -103,6 +103,27 @@ router.post('/login', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+router.post('/refresh', async (req, res, next) => {
+  try {
+    const { refreshToken } = req.body as { refreshToken?: string };
+    if (!refreshToken) return error(res, 'Refresh token required', 400);
+    const result = await AuthService.refreshAccessToken(refreshToken);
+    return success(res, result);
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.post('/logout', authenticate, async (req: AuthRequest, res, next) => {
+  try {
+    const { refreshToken } = req.body as { refreshToken?: string };
+    await AuthService.logout(refreshToken || '', req.user?.sub);
+    return success(res, { loggedOut: true });
+  } catch (e) {
+    next(e);
+  }
+});
+
 router.post('/register', async (req, res, next) => {
   try {
     const { name, email, password } = req.body;

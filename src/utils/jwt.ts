@@ -34,19 +34,34 @@ interface PlatformClaims {
 
 export function signAccessToken(payload: Omit<TokenPayload, 'tokenType'>): string {
   return jwt.sign(
-    { sub: payload.sub, email: payload.email, name: payload.name, role: payload.role, sellerId: payload.sellerId },
+    { sub: payload.sub, email: payload.email, name: payload.name, role: payload.role, sellerId: payload.sellerId, tokenType: 'access' },
     env.JWT_SECRET,
     { expiresIn: env.JWT_EXPIRES_IN } as jwt.SignOptions
   );
 }
 
 export function signRefreshToken(payload: { sub: string }): string {
-  return jwt.sign(payload, env.JWT_SECRET, { expiresIn: env.REFRESH_TOKEN_EXPIRES_IN } as jwt.SignOptions);
+  return jwt.sign(
+    { ...payload, tokenType: 'refresh' },
+    env.JWT_SECRET,
+    { expiresIn: env.REFRESH_TOKEN_EXPIRES_IN } as jwt.SignOptions
+  );
+}
+
+export function verifyRefreshToken(token: string): { sub: string } {
+  const payload = jwt.verify(token, env.JWT_SECRET) as { sub?: string; tokenType?: string };
+  if (payload.tokenType !== 'refresh' || !payload.sub) {
+    throw new Error('Invalid refresh token');
+  }
+  return { sub: payload.sub };
 }
 
 /** Verify QC admin JWT (issued by this service) */
 function verifyQcAdminToken(token: string): TokenPayload {
   const payload = jwt.verify(token, env.JWT_SECRET) as QcAdminClaims & { sellerId?: string };
+  if ((payload as QcAdminClaims & { tokenType?: string }).tokenType !== 'access') {
+    throw new Error('Invalid access token');
+  }
   return {
     sub: payload.sub,
     email: payload.email,
