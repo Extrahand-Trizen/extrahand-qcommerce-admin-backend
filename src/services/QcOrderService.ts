@@ -27,7 +27,7 @@ import {
 import { OrderTimeoutService } from './OrderTimeoutService';
 import { issueOrderRefund } from './PaymentService';
 import { InventoryService } from './InventoryService';
-import { notifyAvailableQcOrder, triggerQcAutoAssign } from './TaskServiceClient';
+import { notifyAvailableQcOrderOnce, triggerQcAutoAssign } from './TaskServiceClient';
 import { getPlatformFeePercent } from '../config/platformFees';
 import { resolvePublicAssetUrl } from '../utils/media';
 import {
@@ -1518,6 +1518,22 @@ export class QcOrderService {
     if (!order) throw new AppError('Order not found', 404);
     if (order.paymentStatus === 'PAID') {
       if (ensureInvoiceOnOrder(order)) await order.save();
+      if (order.fulfillmentStatus === 'PENDING_ACCEPT' && !order.dispatchNotifiedAt) {
+        logger.info('confirmPayment: retrying Quick Commerce partner dispatch for paid order', {
+          orderId: String(order._id),
+          orderNumber: order.orderNumber,
+        });
+        void notifyAvailableQcOrderOnce({
+          orderId: order._id.toString(),
+          orderNumber: order.orderNumber,
+          sellerId: order.sellerId?.toString(),
+          shopName: order.shopName,
+          shopCoordinates: order.shopCoordinates,
+          shopCity: order.shopCity,
+          shopAddress: order.shopAddress,
+          deliveryFee: order.deliveryFeePaise ? Math.round(order.deliveryFeePaise / 100) : 29,
+        });
+      }
       return { order: formatOrder(order) };
     }
     if (order.status !== 'PENDING_PAYMENT') {
@@ -1689,12 +1705,13 @@ export class QcOrderService {
           });
         });
 
-        void notifyAvailableQcOrder({
+        void notifyAvailableQcOrderOnce({
           orderId: order._id.toString(),
           orderNumber: order.orderNumber,
           sellerId: order.sellerId?.toString(),
           shopName: order.shopName,
           shopCoordinates: order.shopCoordinates,
+          shopCity: order.shopCity,
           shopAddress: order.shopAddress,
           deliveryFee: order.deliveryFeePaise ? Math.round(order.deliveryFeePaise / 100) : 29,
         });

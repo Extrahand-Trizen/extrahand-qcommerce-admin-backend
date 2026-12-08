@@ -6,6 +6,7 @@ import {
   notifySellerPartnerAssigned,
   triggerSellerNewOrderAlertIfNeeded,
 } from '../services/QcOrderNotificationService';
+import { notifyAvailableQcOrderOnce } from '../services/TaskServiceClient';
 
 /**
  * Watches `customerorders` for customer-visible lifecycle fields and fans
@@ -21,6 +22,7 @@ import {
 
 const TRACKED_FIELD_PREFIXES = [
   'status',
+  'paymentStatus',
   'fulfillmentStatus',
   'assignmentStatus',
   'executionPhase',
@@ -199,6 +201,34 @@ async function open(): Promise<void> {
               err: (err as Error)?.message,
             });
           });
+
+          if (paymentStatus === 'PAID') {
+            const shopCoordinates =
+              Array.isArray(doc.shopCoordinates) &&
+              doc.shopCoordinates.length === 2 &&
+              typeof doc.shopCoordinates[0] === 'number' &&
+              typeof doc.shopCoordinates[1] === 'number'
+                ? [doc.shopCoordinates[0], doc.shopCoordinates[1]] as [number, number]
+                : undefined;
+            void notifyAvailableQcOrderOnce({
+              orderId: String(doc._id),
+              orderNumber: String(doc.orderNumber),
+              sellerId: doc.sellerId ? String(doc.sellerId) : undefined,
+              shopName: typeof doc.shopName === 'string' ? doc.shopName : undefined,
+              shopCoordinates,
+              shopCity: typeof doc.shopCity === 'string' ? doc.shopCity : undefined,
+              shopAddress: typeof doc.shopAddress === 'string' ? doc.shopAddress : undefined,
+              deliveryFee:
+                typeof doc.deliveryFeePaise === 'number' && doc.deliveryFeePaise
+                  ? Math.round(doc.deliveryFeePaise / 100)
+                  : 29,
+            }).catch((err) => {
+              logger.warn('orderStatusWatcher: Quick Commerce partner dispatch failed', {
+                orderId: String(doc._id),
+                err: err instanceof Error ? err.message : String(err),
+              });
+            });
+          }
         }
 
         if (

@@ -1321,6 +1321,7 @@ router.post('/admin/orders/:id/broadcast-dispatch', ...admin, async (req: AuthRe
       sellerId: String(order.sellerId || ''),
       shopName: order.shopName || undefined,
       shopCoordinates: coords,
+      shopCity: order.shopCity || undefined,
       shopAddress: order.shopAddress || undefined,
       deliveryFee: order.deliveryFeePaise ? order.deliveryFeePaise / 100 : undefined,
     });

@@ -309,6 +309,8 @@ export interface ICustomerOrder extends Document {
   dispatchNotifiedAt?: Date;
   notifiedPartnerCount?: number;
   notifiedCandidates?: IQcNotifiedCandidate[];
+  partnerDispatchClaimedAt?: Date;
+  partnerDispatchAttemptedAt?: Date;
 
   partnerId?: Types.ObjectId | string | null;
   partnerUid?: string | null;
@@ -514,6 +516,8 @@ const CustomerOrderSchema = new Schema<ICustomerOrder>(
 
     dispatchNotifiedAt: { type: Date },
     notifiedPartnerCount: { type: Number, default: 0 },
+    partnerDispatchClaimedAt: { type: Date },
+    partnerDispatchAttemptedAt: { type: Date },
     notifiedCandidates: {
       type: [
         {

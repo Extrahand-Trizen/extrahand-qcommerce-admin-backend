@@ -1,5 +1,6 @@
 import { env } from '../config/env';
 import logger from '../config/logger';
+import CustomerOrder from '../models/CustomerOrder';
 
 /**
  * Thin client for the platform task-service.
@@ -86,6 +87,7 @@ export interface QcNotifyAvailablePayload {
   sellerId?: string;
   shopName?: string;
   shopCoordinates?: [number, number];
+  shopCity?: string;
   shopAddress?: string;
   deliveryFee?: number;
 }
@@ -376,11 +378,14 @@ export async function getQcOrderById(orderId: string): Promise<Record<string, un
 }
 
 /**
- * Notify nearby partners (<= 3 km) via task-service that a new Quick Commerce order is available to apply.
+ * Notify eligible partners via task-service that a new Quick Commerce order is available to apply.
  * Best-effort: task-service outage must not break payment confirmation.
  */
 export async function notifyAvailableQcOrder(payload: QcNotifyAvailablePayload): Promise<QcNotifyAvailableResult | null> {
-  const baseUrl = env.TASK_SERVICE_URL?.trim();
+  const configuredBaseUrl = env.TASK_SERVICE_URL?.trim();
+  const baseUrl =
+    configuredBaseUrl ||
+    (env.NODE_ENV === 'production' ? '' : 'http://localhost:4002');
   const serviceAuth = env.SERVICE_AUTH_TOKEN?.trim();
 
   if (!baseUrl || !serviceAuth) {
@@ -388,6 +393,12 @@ export async function notifyAvailableQcOrder(payload: QcNotifyAvailablePayload):
       orderId: payload.orderId,
     });
     return null;
+  }
+
+  if (!configuredBaseUrl) {
+    logger.info('notifyAvailableQcOrder: using local Task Service default', {
+      orderId: payload.orderId,
+    });
   }
 
   const url = `${baseUrl.replace(/\/$/, '')}/api/v1/qc/internal/notify-available`;
@@ -419,7 +430,14 @@ export async function notifyAvailableQcOrder(payload: QcNotifyAvailablePayload):
     }
 
     const json: any = await res.json().catch(() => null);
-    return json?.data ?? json ?? null;
+    const result = json?.data ?? json ?? null;
+    logger.info('notifyAvailableQcOrder: Task Service dispatch result', {
+      orderId: payload.orderId,
+      success: result?.success,
+      notifiedCount: result?.notifiedCount,
+      reason: result?.reason,
+    });
+    return result;
   } catch (err: any) {
     clearTimeout(timeout);
     if (err?.name === 'AbortError') {
@@ -430,6 +448,72 @@ export async function notifyAvailableQcOrder(payload: QcNotifyAvailablePayload):
         error: err?.message,
       });
     }
+    return null;
+  }
+}
+
+export async function notifyAvailableQcOrderOnce(
+  payload: QcNotifyAvailablePayload,
+): Promise<QcNotifyAvailableResult | null> {
+  const claimedAt = new Date();
+  const claimStaleBefore = new Date(claimedAt.getTime() - 60_000);
+  let claimedOrder: { _id: unknown } | null;
+  try {
+    claimedOrder = await CustomerOrder.findOneAndUpdate(
+      {
+        _id: payload.orderId,
+        paymentStatus: 'PAID',
+        fulfillmentStatus: 'PENDING_ACCEPT',
+        dispatchNotifiedAt: { $exists: false },
+        partnerDispatchAttemptedAt: { $exists: false },
+        $or: [
+          { partnerDispatchClaimedAt: { $exists: false } },
+          { partnerDispatchClaimedAt: { $lt: claimStaleBefore } },
+        ],
+      },
+      { $set: { partnerDispatchClaimedAt: claimedAt } },
+      { new: true },
+    )
+      .select('_id')
+      .lean();
+  } catch (error) {
+    logger.error('notifyAvailableQcOrderOnce: failed to claim dispatch', {
+      orderId: payload.orderId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+
+  if (!claimedOrder) return null;
+
+  const claimFilter = { _id: claimedOrder._id, partnerDispatchClaimedAt: claimedAt };
+  try {
+    const result = await notifyAvailableQcOrder(payload);
+    if (!result || !result.success) {
+      await CustomerOrder.updateOne(claimFilter, {
+        $unset: { partnerDispatchClaimedAt: 1 },
+      });
+      return result;
+    }
+
+    await CustomerOrder.updateOne(claimFilter, {
+      $set: { partnerDispatchAttemptedAt: new Date() },
+      $unset: { partnerDispatchClaimedAt: 1 },
+    });
+    return result;
+  } catch (error) {
+    await CustomerOrder.updateOne(claimFilter, {
+      $unset: { partnerDispatchClaimedAt: 1 },
+    }).catch((releaseError) => {
+      logger.error('notifyAvailableQcOrderOnce: failed to release dispatch claim', {
+        orderId: payload.orderId,
+        error: releaseError instanceof Error ? releaseError.message : String(releaseError),
+      });
+    });
+    logger.error('notifyAvailableQcOrderOnce: dispatch failed', {
+      orderId: payload.orderId,
+      error: error instanceof Error ? error.message : String(error),
+    });
     return null;
   }
 }

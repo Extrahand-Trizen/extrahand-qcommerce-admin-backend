@@ -9,7 +9,7 @@ import { InventoryService } from './InventoryService';
 import { emitNewOrder, emitOrderUpdated } from '../socket/orderSocket';
 import { ACCEPT_WINDOW_SECONDS } from '../config/orderFulfillment';
 import { QcDeliveryOptionsService } from './QcDeliveryOptionsService';
-import { notifyAvailableQcOrder } from './TaskServiceClient';
+import { notifyAvailableQcOrderOnce } from './TaskServiceClient';
 import { SellerLedgerService } from './SellerLedgerService';
 
 /**
@@ -134,12 +134,13 @@ export class OrderTimeoutService {
       });
     }
 
-    void notifyAvailableQcOrder({
+    void notifyAvailableQcOrderOnce({
       orderId: order._id.toString(),
       orderNumber: order.orderNumber,
       sellerId: order.sellerId?.toString(),
       shopName: order.shopName,
       shopCoordinates: order.shopCoordinates,
+      shopCity: order.shopCity,
       shopAddress: order.shopAddress,
       deliveryFee: order.deliveryFeePaise ? Math.round(order.deliveryFeePaise / 100) : 29,
     });
