@@ -6,6 +6,8 @@ export interface ParsedMinioEndpoint {
   useSSL: boolean;
 }
 
+export const DELIVERY_PARTNER_ISSUE_EVIDENCE_SUBDIR = 'delivery-partner-issue-evidence';
+
 export function getMinioAccessKey(): string {
   return env.MINIO_ACCESS_KEY || env.MINIO_ROOT_USER || '';
 }
@@ -38,7 +40,11 @@ export function parseMinioEndpoint(): ParsedMinioEndpoint | null {
 
 export function isPrivateSubdir(subdir: string): boolean {
   const norm = String(subdir || '').trim().toLowerCase();
-  return norm === 'seller-documents' || norm === 'bank-documents';
+  return (
+    norm === 'seller-documents' ||
+    norm === 'bank-documents' ||
+    norm === DELIVERY_PARTNER_ISSUE_EVIDENCE_SUBDIR
+  );
 }
 
 export function isPrivateBucket(bucket: string): boolean {

@@ -12,7 +12,9 @@ import {
   isPrivateBucket,
   isPrivateSubdir,
   parseMinioEndpoint,
+  DELIVERY_PARTNER_ISSUE_EVIDENCE_SUBDIR,
 } from './minioConfig';
+import { bucketPolicyAllowsAnonymousRead } from './minioPolicy';
 
 export interface UploadResult {
   url: string;
@@ -47,9 +49,25 @@ export async function getMinioClient() {
   });
 }
 
-async function ensureBucket(client: Awaited<ReturnType<typeof getMinioClient>>, bucket: string) {
+function isMissingBucketPolicyError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    ['NoSuchBucketPolicy', 'NoSuchPolicy'].includes(String(err.code))
+  );
+}
+
+async function ensureBucket(
+  client: Awaited<ReturnType<typeof getMinioClient>>,
+  bucket: string,
+  requirePrivatePolicy = false,
+) {
   const exists = await client.bucketExists(bucket);
   if (!exists) {
+    if (requirePrivatePolicy) {
+      throw new Error('The dedicated delivery partner issue evidence bucket must be provisioned in advance');
+    }
     if (env.MINIO_REGION_NAME) {
       await client.makeBucket(bucket, env.MINIO_REGION_NAME);
     } else {
@@ -59,12 +77,34 @@ async function ensureBucket(client: Awaited<ReturnType<typeof getMinioClient>>, 
   }
 
   if (isPrivateBucket(bucket)) {
-    // SECURITY: Private buckets (seller-doc) must NEVER have anonymous public read access.
+    // Delivery partner evidence buckets are inspected, never modified during upload.
+    if (requirePrivatePolicy) {
+      let policy = '';
+      try {
+        policy = await client.getBucketPolicy(bucket);
+      } catch (err) {
+        if (!isMissingBucketPolicyError(err)) {
+          throw new Error('Could not verify private storage for delivery partner evidence');
+        }
+      }
+      if (policy && bucketPolicyAllowsAnonymousRead(policy)) {
+        throw new Error('Delivery partner issue evidence bucket permits anonymous reads');
+      }
+      return;
+    }
+
+    // Other private-document uploads retain their existing policy enforcement.
     try {
       // Clear wildcard policy if one exists
       await client.setBucketPolicy(bucket, '');
-    } catch {
-      // Silently continue if empty policy format is rejected
+    } catch (err) {
+      if (requirePrivatePolicy && !isMissingBucketPolicyError(err)) {
+        logger.error('Could not enforce private bucket policy for delivery partner evidence', {
+          bucket,
+          error: err,
+        });
+        throw new Error('Could not ensure private storage for delivery partner evidence');
+      }
     }
     return;
   }
@@ -90,7 +130,11 @@ async function ensureBucket(client: Awaited<ReturnType<typeof getMinioClient>>, 
 async function uploadToMinio(file: Express.Multer.File, subdir: string): Promise<UploadResult> {
   const client = await getMinioClient();
   const bucket = getBucketForSubdir(subdir);
-  await ensureBucket(client, bucket);
+  await ensureBucket(
+    client,
+    bucket,
+    subdir === DELIVERY_PARTNER_ISSUE_EVIDENCE_SUBDIR,
+  );
 
   const ext = path.extname(file.originalname) || '.bin';
   const storedName = `${uuidv4()}${ext}`;
@@ -327,7 +371,13 @@ export function parseStoredAssetPath(targetUrl?: string | null): StoredAssetPath
     rel = target.slice(idx + marker.length);
   } else if (target.startsWith('uploads/')) {
     rel = target.slice('uploads/'.length);
-  } else if (target.startsWith('seller-documents/') || target.startsWith('bank-documents/') || target.startsWith('shop-images/') || target.startsWith('products/')) {
+  } else if (
+    target.startsWith('seller-documents/') ||
+    target.startsWith('bank-documents/') ||
+    target.startsWith(`${DELIVERY_PARTNER_ISSUE_EVIDENCE_SUBDIR}/`) ||
+    target.startsWith('shop-images/') ||
+    target.startsWith('products/')
+  ) {
     rel = target;
   }
 

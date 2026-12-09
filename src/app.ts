@@ -28,6 +28,9 @@ import inviteRoutes from './routes/invites';
 import recommendationRoutes from './routes/recommendations';
 import partnerPickupRoutes from './routes/partnerPickup';
 import partnerOrderRoutes from './routes/partnerOrders';
+import deliveryPartnerIssueCategoryRoutes from './routes/deliveryPartnerIssueCategories';
+import deliveryPartnerIssueRoutes from './routes/deliveryPartnerIssues';
+import deliveryPartnerIssueAdminRoutes from './routes/deliveryPartnerIssueAdmin';
 import { serviceAuthMiddleware } from './middleware/serviceAuth';
 import { InternalAdminOrderController } from './controllers/InternalAdminOrderController';
 import { InternalRefundController } from './controllers/InternalRefundController';
@@ -58,7 +61,7 @@ app.use(cors({
   },
   credentials: true,
   methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Idempotency-Key'],
 }));
 app.use(compression());
 app.use(express.json({ limit: '10mb' }));
@@ -129,6 +132,7 @@ app.post(
 
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/admin/dashboard', dashboardRoutes);
+app.use('/api/v1/admin/delivery-partner-issues', deliveryPartnerIssueAdminRoutes);
 app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/invites', inviteRoutes);
 app.use('/api/v1', recommendationRoutes);
@@ -147,9 +151,11 @@ app.use('/api/v1/seller', sellerExportRoutes);
 app.use('/api/v1/seller', sellerStaffRoutes);
 app.use('/api/v1/sellers', sellerStaffRoutes);
 app.use('/api/v1/seller', sellerRoutes);
+app.use('/api/v1/seller', deliveryPartnerIssueRoutes);
 app.use('/api/v1', sellerPaymentRoutes);
 app.use('/api/v1', storeRoutes);
 app.use('/api/v1', assistantRoutes);
+app.use('/api/v1', deliveryPartnerIssueCategoryRoutes);
 
 // 404 handler for undefined API routes
 app.use((req, res) => {

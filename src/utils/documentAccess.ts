@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { env } from '../config/env';
+import { DELIVERY_PARTNER_ISSUE_EVIDENCE_SUBDIR } from './minioConfig';
 
 /**
  * Sensitive document types that must never be exposed publicly.
@@ -36,7 +37,11 @@ export function isSensitiveDocumentType(docType?: string | null): boolean {
 /** Check whether an upload subdirectory contains private KYC/bank documents. */
 export function isPrivateSubdir(subdir: string): boolean {
   const norm = subdir.trim().toLowerCase();
-  return norm === 'seller-documents' || norm === 'bank-documents';
+  return (
+    norm === 'seller-documents' ||
+    norm === 'bank-documents' ||
+    norm === DELIVERY_PARTNER_ISSUE_EVIDENCE_SUBDIR
+  );
 }
 
 /**

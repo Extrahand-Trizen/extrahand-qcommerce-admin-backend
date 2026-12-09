@@ -41,6 +41,10 @@ import OrderPickupQR from '../models/OrderPickupQR';
 import { emitNewOrder, emitOrderUpdated } from '../socket/orderSocket';
 import { SellerLedgerService } from './SellerLedgerService';
 import logger from '../config/logger';
+import {
+  resolveReportableDeliveryPartnerAssignment,
+  type DeliveryPartnerAssignmentOrder,
+} from '../utils/deliveryPartnerAssignment';
 
 const MIN_ORDER_PAISE = 100;
 const FREE_DELIVERY_THRESHOLD_PAISE = 19900;
@@ -885,7 +889,10 @@ export function formatOrder(order: {
   scheduledDate?: Date;
   scheduledTimeStart?: string;
   scheduledTimeEnd?: string;
-}, opts: { forSeller?: boolean; forPartner?: boolean } = {}) {
+} & DeliveryPartnerAssignmentOrder, opts: { forSeller?: boolean; forPartner?: boolean } = {}) {
+  const reportableAssignment = opts.forSeller
+    ? resolveReportableDeliveryPartnerAssignment(order)
+    : null;
   return {
     id: order._id.toString(),
     orderNumber: order.orderNumber,
@@ -936,6 +943,13 @@ export function formatOrder(order: {
         partnerPhone: order.partnerPhone ?? null,
         partnerAcceptedAt: order.partnerAcceptedAt ?? null,
         completedAt: order.completedAt ?? null,
+      }
+      : {}),
+    ...(opts.forSeller
+      ? {
+        reportableDeliveryPartner: reportableAssignment
+          ? { name: reportableAssignment.deliveryPartnerName }
+          : null,
       }
       : {}),
     fulfillmentEvents: order.fulfillmentEvents ?? [],
