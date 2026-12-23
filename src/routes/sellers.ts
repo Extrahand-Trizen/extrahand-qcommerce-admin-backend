@@ -31,7 +31,7 @@ import SellerRole from '../models/SellerRole';
 import CustomerOrder from '../models/CustomerOrder';
 import SellerLedger from '../models/SellerLedger';
 import { calculateSellerOrderEarnings } from '../config/sellerSettlement';
-import { getQcOrderById, notifyAvailableQcOrder, notifyQcPartner } from '../services/TaskServiceClient';
+import { notifyAvailableQcOrder, notifyQcPartner } from '../services/TaskServiceClient';
 import { getPlatformDatabaseConnection } from '../config/database';
 import { DOCUMENT_TYPES } from '../types';
 import { InternalAdminOrderController } from '../controllers/InternalAdminOrderController';
@@ -318,7 +318,16 @@ const getAdminOrderDetails = async (
     const id = req.params.id;
     const includePartnerCandidates = dispatchCandidatesOnly ||
       String(req.query.includePartnerCandidates || 'true').toLowerCase() !== 'false';
-    const o = await getQcOrderById(id) as any;
+    const o = await CustomerOrder.findOne({
+      $or: [
+        ...(mongoose.Types.ObjectId.isValid(id) ? [{ _id: new mongoose.Types.ObjectId(id) }] : []),
+        { orderNumber: id },
+        { orderNumber: id.startsWith('#') ? id : `#${id}` },
+      ],
+    }).lean() as any;
+    if (!o) {
+      throw new AppError('Order not found', 404);
+    }
 
     const assignedPartner = (o.assignedTo?.name || o.assignedHelperName || o.deliveryPartnerName) ? {
       id: String(o.assignedTo?.userId || o.assignedTo?.profileId || o.deliveryPartnerUid || 'partner'),
